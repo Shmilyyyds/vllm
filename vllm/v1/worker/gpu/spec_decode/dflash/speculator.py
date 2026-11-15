@@ -10,6 +10,7 @@ from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.profiler.benchmark import profiled
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -312,6 +313,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 }
 
     @torch.inference_mode()
+    @profiled("draft.backbone")
     def _run_model(
         self,
         num_tokens: int,

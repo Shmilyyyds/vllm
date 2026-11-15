@@ -28,6 +28,7 @@ from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
+from vllm.profiler.benchmark import profiled
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -706,6 +707,7 @@ class FlexAttentionMetadata:
 
         return transformed_score_mod
 
+    @profiled("attention.block_mask.direct")
     def _build_block_mask_direct(self) -> BlockMask:
         """Direct block mask construction for paged KV cache attention.
 
@@ -838,6 +840,7 @@ class FlexAttentionMetadata:
             block_mask_kwargs["compute_q_blocks"] = False
         return BlockMask.from_kv_blocks(**block_mask_kwargs)
 
+    @profiled("attention.block_mask.generic")
     def build_block_mask(self) -> BlockMask:
         mask_mod = self.get_mask_mod()
         kv_len = (
@@ -1029,6 +1032,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         mode = self.vllm_config.compilation_config.cudagraph_mode
         return mode is not None and mode.has_full_cudagraphs()
 
+    @profiled("attention.metadata")
     def build(
         self,
         common_prefix_len: int,

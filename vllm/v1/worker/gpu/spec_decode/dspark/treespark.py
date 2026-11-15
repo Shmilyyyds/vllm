@@ -9,6 +9,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.profiler.benchmark import profiled
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -44,6 +45,7 @@ class TreeSparkBatch:
     accepted_src: list[int] = field(default_factory=list)
     accepted_dst: list[int] = field(default_factory=list)
 
+    @profiled("treespark.verify_batch")
     def verify(
         self,
         logits: torch.Tensor,
@@ -157,6 +159,7 @@ class TreeSparkBatch:
             num_rejected=num_rejected,
         )
 
+    @profiled("treespark.commit")
     def commit(
         self,
         hidden_states: torch.Tensor,
@@ -198,6 +201,7 @@ class TreeSparkSpeculator(DSparkSpeculator):
         self.latest_drafts: DraftTokenIds | None = None
         self._base_logits: torch.Tensor | None = None
 
+    @profiled("draft.generate")
     def _generate_draft(
         self,
         num_reqs: int,
@@ -234,6 +238,7 @@ class TreeSparkSpeculator(DSparkSpeculator):
             return full.scatter_(0, ids.long(), logits[0])
         return logits[0]
 
+    @profiled("treespark.publish")
     def publish(
         self, batch: InputBatch, sampler: Sampler, num_sampled: torch.Tensor
     ) -> torch.Tensor:
@@ -292,6 +297,7 @@ class TreeSparkSpeculator(DSparkSpeculator):
         self.latest_drafts = DraftTokenIds(batch.req_ids, drafts)
         return result
 
+    @profiled("treespark.prepare_batch")
     def prepare_tree_batch(
         self, batch: InputBatch, scheduled: dict[str, list[int]]
     ) -> TreeSparkBatch | None:

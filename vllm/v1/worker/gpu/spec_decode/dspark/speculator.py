@@ -30,6 +30,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.profiler.benchmark import profiled
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
@@ -166,6 +167,7 @@ class DSparkSpeculator(DFlashSpeculator):
             logits_cache_row_mapping=self.draft_logits.row_mapping,
         )
 
+    @profiled("dspark.select_chain")
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
@@ -270,6 +272,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 num_reqs, n_spec
             )
 
+    @profiled("draft.generate")
     def _generate_draft(
         self,
         num_reqs: int,

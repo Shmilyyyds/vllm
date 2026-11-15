@@ -170,3 +170,10 @@ must not be presented as the single-request migration comparison. The
 current tree path's host synchronization and eager execution remain part
 of the measured cost; this benchmark does not imply support for tree
 CUDA graphs or asynchronous scheduling.
+
+For short, annotated CPU/GPU traces of matched DSpark, the tree chain and
+adaptive trees, see the [TreeSpark profiling guide (Chinese)](treespark_profiling.zh-CN.md).
+The benchmark supports `--profile torch` or `--profile cuda`, with
+`--profile-requests`, `--profile-delay` and `--profile-steps` controlling a
+separate diagnostic session after warmup. Runs with profiling enabled are
+diagnostic; repeat without `--profile` to report performance.

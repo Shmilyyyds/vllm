@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 
 import torch
 
+from vllm.profiler.benchmark import profiled
+
 
 def _log_acceptance(log_q: float, a: float, b: float) -> float:
     if log_q == -math.inf:
@@ -36,6 +38,7 @@ class DraftTree:
         return mask
 
 
+@profiled("treespark.expand")
 def expand_tree(
     anchor: int,
     conditional: Callable[[int, int], torch.Tensor],
@@ -120,6 +123,7 @@ def expand_tree(
     return tree
 
 
+@profiled("treespark.verify_path")
 def verify_tree(
     tree: DraftTree,
     count: int,

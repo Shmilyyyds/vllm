@@ -171,10 +171,89 @@ def engine_options(args, max_model_len: int) -> dict:
                 "calibration_b": -0.4587,
             }
         options["speculative_config"] = spec
+    if args.profile:
+        profiler = {"profiler": args.profile}
+        if args.profile == "torch":
+            profiler.update(
+                torch_profiler_dir=str(args.output / "traces" / args.worker),
+                torch_profiler_activities=["CPU", "CUDA"],
+                torch_profiler_with_stack=False,
+                torch_profiler_record_shapes=False,
+                torch_profiler_with_memory=False,
+                ignore_frontend=True,
+            )
+        options["profiler_config"] = profiler
     return options
 
 
+def profile_requests(args, llm, prompts, params, tokenize) -> None:
+    trace_dir = args.output / "traces" / args.worker
+    report = {
+        "mode": args.worker,
+        "profiler": args.profile,
+        "trace_directory": str(trace_dir) if args.profile == "torch" else None,
+        "cuda_trace_note": (
+            "Nsight Systems writes the report selected by its --output option."
+            if args.profile == "cuda" else None
+        ),
+        "delay_iterations": args.profile_delay,
+        "max_iterations": args.profile_steps,
+        "note": (
+            "Diagnostic requests only; timings include profiling overhead and "
+            "must not be compared with benchmark throughput. Iteration bounds "
+            "count worker iterations, not requests or output tokens. Inspect "
+            "the trace to distinguish prefill from decode."
+        ),
+        "requests": [],
+    }
+    path = args.output / f"{args.worker}-profile.json"
+    for number, prompt in enumerate(prompts[:args.profile_requests], start=1):
+        prefix = f"{args.worker}-request{number}"
+        print(f"PROFILE {prefix}", flush=True)
+        inputs = [{"prompt_token_ids": tokenize(prompt)}]
+        before = read_metrics(llm)
+        llm.start_profile(
+            profile_prefix=prefix,
+            delay_iterations=args.profile_delay,
+            max_iterations=args.profile_steps,
+        )
+        try:
+            start = time.perf_counter()
+            output = llm.generate(inputs, params, use_tqdm=False)[0]
+            wall = time.perf_counter() - start
+        finally:
+            llm.stop_profile()
+        after = read_metrics(llm)
+        generated = output.outputs[0]
+        traces = (
+            sorted(str(path) for path in trace_dir.glob(f"{prefix}_*.pt.trace.json*"))
+            if args.profile == "torch" else []
+        )
+        report["requests"].append({
+            "profile_prefix": prefix,
+            "dataset": prompt["dataset"],
+            "index": prompt["index"],
+            "prompt_tokens": len(output.prompt_token_ids),
+            "token_ids": list(generated.token_ids),
+            "text": generated.text,
+            "finish_reason": generated.finish_reason,
+            "wall_s_diagnostic": wall,
+            "trace_files": traces,
+            "metrics": {key: after[key] - before[key] for key in METRICS},
+        })
+        write_json(path, report)
+        if args.profile == "torch" and not traces:
+            raise RuntimeError(
+                f"No PyTorch trace was written for {prefix} in {trace_dir}. "
+                "Inspect worker logs and try a smaller --profile-delay if the "
+                "request completed before profiling started."
+            )
+
+
 def run_worker(args) -> None:
+    if args.profile:
+        os.environ["TREESPARK_PROFILE_RANGES"] = "1"
+        os.environ["TREESPARK_PROFILE_KIND"] = args.profile
     import torch
     from transformers import AutoTokenizer
 
@@ -182,6 +261,8 @@ def run_worker(args) -> None:
 
     manifest = read_json(args.output / "manifest.json")
     prompts = manifest["prompts"]
+    if args.profile and args.profile_requests > len(prompts):
+        raise ValueError("--profile-requests exceeds the number of selected prompts")
     tokenizer = AutoTokenizer.from_pretrained(str(args.target), local_files_only=True)
 
     def tokenize(prompt):
@@ -215,6 +296,8 @@ def run_worker(args) -> None:
         "passes": [],
     }
     for number in range(args.warmup + args.repeats):
+        if args.profile and number == args.warmup:
+            profile_requests(args, llm, prompts, params, tokenize)
         phase = "warmup" if number < args.warmup else "measurement"
         repeat = number + 1 if phase == "warmup" else number - args.warmup + 1
         print(f"START {args.worker} {phase} {repeat}", flush=True)
@@ -311,6 +394,12 @@ def summarize(args, manifest: dict, failed: list) -> None:
         "vs vLLM chain7 | vs historical same arm | accepted/round | nodes/round |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if args.profile:
+        lines[2:2] = [
+            "Diagnostic run: profiling sessions are excluded from the rates "
+            "below, but code annotations remain enabled. Re-run without "
+            "--profile for performance conclusions.", "",
+        ]
     for mode, row in summary.items():
         rate = row["tok_per_s_median"]
         ratios = {}
@@ -354,7 +443,9 @@ def summarize(args, manifest: dict, failed: list) -> None:
         lines += ["", f"FAILED modes (excluded): {', '.join(failed)}"]
     rendered = "\n".join(lines) + "\n"
     (args.output / "summary.md").write_text(rendered, encoding="utf-8")
-    write_json(args.output / "summary.json", {"modes": summary, "failed": failed})
+    write_json(args.output / "summary.json", {
+        "modes": summary, "failed": failed, "diagnostic_run": bool(args.profile),
+    })
     print(rendered, flush=True)
 
 
@@ -374,18 +465,46 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=1, help="Untimed corpus passes")
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--profile", choices=("torch", "cuda"),
+        help="Capture diagnostic requests after warmup (cuda requires nsys)",
+    )
+    parser.add_argument(
+        "--profile-requests", type=int, default=1,
+        help="Number of leading selected prompts to profile separately",
+    )
+    parser.add_argument(
+        "--profile-delay", type=int, default=2,
+        help="Worker iterations to skip in each profiling session",
+    )
+    parser.add_argument(
+        "--profile-steps", type=int, default=20,
+        help="Maximum worker iterations captured in each profiling session",
+    )
     parser.add_argument("--worker", choices=MODES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.skip < 0 or args.warmup < 0 or min(
         args.per_dataset, args.max_new_tokens, args.batch_size, args.repeats
     ) < 1:
         parser.error("Counts must be positive; skip and warmup may be zero")
+    if args.profile_delay < 0 or min(args.profile_requests, args.profile_steps) < 1:
+        parser.error("Profile counts must be positive; profile delay may be zero")
+    if args.profile:
+        if args.batch_size != 1:
+            parser.error("Profiling requires --batch-size 1")
+        if args.warmup < 1:
+            parser.error("Profiling requires at least one warmup pass")
+        if args.profile_requests > len(DATASETS) * args.per_dataset:
+            parser.error("--profile-requests exceeds the number of selected prompts")
     for key in ("target", "draft", "data_dir", "legacy_run", "output"):
         value = getattr(args, key)
         if value is not None:
             setattr(args, key, value.resolve())
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.profile:
+        os.environ["TREESPARK_PROFILE_RANGES"] = "1"
+        os.environ["TREESPARK_PROFILE_KIND"] = args.profile
     if args.worker:
         run_worker(args)
         return 0
