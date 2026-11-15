@@ -19,10 +19,11 @@ import time
 from pathlib import Path
 
 DATASETS = ("gsm8k", "math500", "humaneval", "mbpp", "mt-bench", "alpaca")
-MODES = (
+DEFAULT_MODES = (
     "ar", "dspark", "chain7", "adapt0.02", "adapt0.05",
     "native_ar", "native_dspark",
 )
+MODES = (*DEFAULT_MODES, "native_dspark_eager")
 METRICS = {
     "draft_rounds": "vllm:spec_decode_num_drafts",
     "verified_nodes": "vllm:spec_decode_num_draft_tokens",
@@ -132,6 +133,35 @@ def read_metrics(llm) -> dict:
     }
 
 
+def configure_profiling(profiler: str | None) -> None:
+    os.environ["TREESPARK_PROFILE_RANGES"] = "1" if profiler else "0"
+    if profiler:
+        os.environ["TREESPARK_PROFILE_KIND"] = profiler
+    else:
+        os.environ.pop("TREESPARK_PROFILE_KIND", None)
+
+
+def frontend_config(llm) -> dict:
+    config = llm.llm_engine.vllm_config
+    compilation = config.compilation_config
+    backend = config.attention_config.backend
+    return {
+        "enforce_eager": config.model_config.enforce_eager,
+        "async_scheduling": config.scheduler_config.async_scheduling,
+        "compilation_mode": getattr(compilation.mode, "name", compilation.mode),
+        "cudagraph_mode": getattr(
+            compilation.cudagraph_mode, "name", compilation.cudagraph_mode
+        ),
+        "attention_backend_request": backend.name if backend else "auto",
+        "use_v2_model_runner": config.use_v2_model_runner,
+        "note": (
+            "Frontend configuration, not the final GPU worker configuration. "
+            "Inspect run.log for the selected attention backend and CUDA Graph "
+            "fallbacks. Auto does not identify the selected backend."
+        ),
+    }
+
+
 def engine_options(args, max_model_len: int) -> dict:
     options = dict(
         model=str(args.target),
@@ -152,6 +182,8 @@ def engine_options(args, max_model_len: int) -> dict:
             async_scheduling=False,
             attention_config={"backend": "FLEX_ATTENTION"},
         )
+    if args.worker == "native_dspark_eager":
+        options["enforce_eager"] = True
     if args.worker not in ("ar", "native_ar"):
         spec = {
             "method": "dspark",
@@ -251,9 +283,7 @@ def profile_requests(args, llm, prompts, params, tokenize) -> None:
 
 
 def run_worker(args) -> None:
-    if args.profile:
-        os.environ["TREESPARK_PROFILE_RANGES"] = "1"
-        os.environ["TREESPARK_PROFILE_KIND"] = args.profile
+    configure_profiling(args.profile)
     import torch
     from transformers import AutoTokenizer
 
@@ -286,6 +316,11 @@ def run_worker(args) -> None:
     report = {
         "mode": args.worker,
         "engine_options": options,
+        "frontend_config": frontend_config(llm),
+        "profiling": {
+            "profiler": args.profile,
+            "stage_annotations_enabled": bool(args.profile),
+        },
         "input_token_ids_sha256": digest(prompt_ids),
         "versions": {
             package: importlib.metadata.version(package)
@@ -295,6 +330,9 @@ def run_worker(args) -> None:
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "passes": [],
     }
+    print(
+        f"CONFIG {args.worker}: {json.dumps(report['frontend_config'])}", flush=True
+    )
     for number in range(args.warmup + args.repeats):
         if args.profile and number == args.warmup:
             profile_requests(args, llm, prompts, params, tokenize)
@@ -389,7 +427,9 @@ def summarize(args, manifest: dict, failed: list) -> None:
         f"batch size: {args.batch_size}; measured repeats: {args.repeats}.", "",
         "Rates are median output tokens/s; actual output counts are saved per pass.",
         "ar/dspark/chain7/adapt*: FlexAttention, eager, synchronous. "
-        "native_*: vLLM default attention, compilation and scheduling settings.", "",
+        "native_ar/native_dspark: vLLM default attention, compilation and "
+        "scheduling settings. native_dspark_eager: the same default options "
+        "with only enforce_eager=True added.", "",
         "| mode | tokens/s | seconds | vs matched DSpark | vs native DSpark | "
         "vs vLLM chain7 | vs historical same arm | accepted/round | nodes/round |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -458,7 +498,10 @@ def main() -> int:
     parser.add_argument(
         "--output", type=Path, required=True, help="New results directory"
     )
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument(
+        "--modes", nargs="+", choices=MODES, default=list(DEFAULT_MODES),
+        help="Modes to measure; native_dspark_eager is an opt-in eager ablation",
+    )
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument("--per-dataset", type=int, default=17)
     parser.add_argument("--max-new-tokens", type=int, default=150)
@@ -502,9 +545,7 @@ def main() -> int:
             setattr(args, key, value.resolve())
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
-    if args.profile:
-        os.environ["TREESPARK_PROFILE_RANGES"] = "1"
-        os.environ["TREESPARK_PROFILE_KIND"] = args.profile
+    configure_profiling(args.profile)
     if args.worker:
         run_worker(args)
         return 0

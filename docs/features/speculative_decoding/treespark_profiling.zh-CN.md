@@ -13,23 +13,21 @@
 下面所有命令都在 **Linux 服务器、已集成 TreeSpark 的 vLLM 仓库根目录**
 运行，使用 Bash。这个目录不是存放旧实验的 `/NVME2/liangyy/TreeSpark`。
 
-把本次提供的 `treespark-profiling.patch` 上传到服务器的
-`/tmp/treespark-profiling.patch`，再执行：
+已通过 Git 同步本项目时，在服务器当前跟踪分支执行：
 
 ```bash
 git status --short
-git apply --check /tmp/treespark-profiling.patch
-git apply /tmp/treespark-profiling.patch
+git pull --ff-only
 ```
 
-如果检查报告冲突，先核对服务器版本及本地修改，不要强制覆盖或重置仓库。
-如果已通过其他方式同步了同一份诊断代码，无需重复应用补丁。
+本地修改须先提交并推送，服务器才能拉取。如果拉取报告本地修改冲突或分支
+分叉，先处理具体差异，不要强制覆盖或重置仓库。无需重复应用旧补丁。
 
 设置当前 vLLM 环境和模型路径：
 
 ```bash
 set -euo pipefail
-PY="$PWD/.venv/bin/python"
+PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
 ASSETS=/NVME2/liangyy/TreeSpark
 export CUDA_VISIBLE_DEVICES=0
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
@@ -155,7 +153,8 @@ PyTorch 模式未找到对应请求的时间线文件时会报错，避免把未
 它后面的 `treespark.publish`，不能只按同名范围直接比较。父范围已包含子范围，
 例如 `treespark.verify_batch` 包含 `treespark.verify_path`，这些时间不能相加。
 `--profile` 自动给子进程启用 `TREESPARK_PROFILE_RANGES=1` 阶段标注；默认不启用，
-正常性能复测无需手动设置这个环境变量。
+正常性能复测无需手动设置这个环境变量。未传入 `--profile` 时，脚本将标注设置为
+关闭，并移除继承的 `TREESPARK_PROFILE_KIND`，避免上次诊断留下的环境变量影响测速。
 
 先比较 `dspark` 和 `chain7` 的同类生成轮次，再看 `adapt0.05` 是否用更多计算
 换到了足够多的输出。将每轮耗时、每个输出 token 的耗时以及接受数量一起看。
@@ -194,3 +193,76 @@ FINAL_ROOT="$(mktemp -d "$ASSETS/runs/treespark_recheck_XXXXXXXX")"
 
 进一步参考仓库的 [Profiling vLLM](../../contributing/profiling.md) 和
 [NVIDIA Nsight Systems User Guide](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)。
+
+## 6. 只改变 enforce_eager，定位默认 DSpark 的速度优势
+
+`native_dspark_eager` 是显式选择才运行的对照模式；不改变默认模式列表。
+它与 `native_dspark` 的引擎传参只相差 `enforce_eager=True`。两者都使用相同
+DSpark 方法、草稿模型、7 个候选、提示词、随机种子和停止规则。
+
+| 模式 | 注意力与调度 | 模型级编译和 CUDA Graph |
+| --- | --- | --- |
+| `native_dspark` | vLLM 默认选择 | vLLM 默认选择 |
+| `native_dspark_eager` | 同样交给 vLLM 默认选择 | 设置 `enforce_eager=True` |
+| `dspark` | 强制 FlexAttention、同步调度 | 设置 `enforce_eager=True` |
+
+这轮测试测量 `enforce_eager` 这一开关的整体影响，它同时改变模型级编译和
+CUDA Graph 设置，不能单独归因于其中一个。`native_dspark_eager` 不启用树算法。
+
+将本地这两个文件通过 Git 同步到服务器后，在服务器 Bash 中执行：
+
+```bash
+conda activate /NVME2/liangyy/envs/treespark_vllm
+cd /NVME2/liangyy/vllm
+set -euo pipefail
+
+PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
+ASSETS=/NVME2/liangyy/TreeSpark
+export CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+
+"$PY" -P benchmarks/benchmark_treespark.py --help
+"$PY" -P -c 'import vllm; print(vllm.__file__)'
+
+mkdir -p "$ASSETS/runs"
+RUN_ROOT="$(mktemp -d "$ASSETS/runs/dspark_eager_XXXXXXXX")"
+printf '结果目录：%s\n' "$RUN_ROOT"
+
+"$PY" -P -u benchmarks/benchmark_treespark.py \
+  --target "$ASSETS/checkpoints/Qwen3-4B" \
+  --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+  --data-dir "$ASSETS/eval_datasets" \
+  --modes native_dspark native_dspark_eager dspark \
+  --skip 8 --per-dataset 17 --max-new-tokens 150 \
+  --batch-size 1 --warmup 1 --repeats 3 \
+  --output "$RUN_ROOT/results" \
+  2>&1 | tee "$RUN_ROOT/run.log"
+
+cat "$RUN_ROOT/results/summary.md"
+```
+
+帮助中应出现 `native_dspark_eager`，`vllm.__file__` 应指向当前服务器仓库。
+本轮不要添加 `--profile`，也不要用 `nsys` 包裹命令。保持所选 GPU 空闲，三个
+模式按顺序运行；每个模式使用102条请求预热一次，再测量3遍。不需要重新安装
+Python 依赖或编译 CUDA 扩展。
+
+每个模式的 JSON 保存以下信息：
+
+- `engine_options`：传给 LLM 的输入参数；两种 native 模式只相差 eager 开关。
+- `frontend_config`：前端解析后的 eager、编译、CUDA Graph、调度设置。
+- `profiling`：本次是否启用分析和阶段标记。
+- `passes`：各次测速、输出数量与草稿接受统计。
+
+前端的 `attention_backend_request="auto"` 不代表已确认实际注意力后端；GPU
+worker 也可能调整 CUDA Graph 模式。保留完整 `run.log`，检查两个 native 模式
+实际选中的注意力后端、调度设置以及回退日志。若它们发生其他变化，本轮测到
+的是 eager 开关及其连带配置变化，需要固定额外变化后再做严格隔离。
+
+先比较同一次运行的 `native_dspark` 与 `native_dspark_eager`，再看后者距离
+`dspark` 多远。前者体现 eager 开关的整体影响，后者还包含注意力和调度差异。
+不能把不同因素的贡献直接相加，也不要拿旧的317 tokens/s直接代替这轮基线。
+若差异接近重复测量波动，再换顺序用新目录复测。
+
+分析时提供整个 `RUN_ROOT`，至少包括 `results/summary.md`、`results/summary.json`、
+三个模式的结果 JSON 和 `run.log`。
