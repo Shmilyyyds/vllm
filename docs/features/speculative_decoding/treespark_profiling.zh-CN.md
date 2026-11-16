@@ -26,7 +26,9 @@ git pull --ff-only
 设置当前 vLLM 环境和模型路径：
 
 ```bash
-set -euo pipefail
+set +e
+set +u
+set -o pipefail
 PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
 ASSETS=/NVME2/liangyy/TreeSpark
 export CUDA_VISIBLE_DEVICES=0
@@ -39,6 +41,9 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 
 `PY` 应指向此前成功跑 benchmark 的 vLLM 环境；若环境位置不同，只修改这一行。
 输出中的 `vllm` 路径必须是刚更新的仓库，帮助信息应出现 `--profile`。
+这里的命令供交互式终端使用，不启用 `set -e`，避免测速报错时整个终端退出。
+`pipefail` 保留经 `tee` 保存日志后的失败状态。任一步失败都先处理日志中的错误，
+再运行后续步骤。
 
 ## 2. 用 PyTorch Profiler 先采集
 
@@ -214,7 +219,9 @@ CUDA Graph 设置，不能单独归因于其中一个。`native_dspark_eager` �
 ```bash
 conda activate /NVME2/liangyy/envs/treespark_vllm
 cd /NVME2/liangyy/vllm
-set -euo pipefail
+set +e
+set +u
+set -o pipefail
 
 PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
 ASSETS=/NVME2/liangyy/TreeSpark
@@ -305,7 +312,9 @@ generic 路径现在会把“部分可见块”和“整块可见块”的索引
 ```bash
 conda activate /NVME2/liangyy/envs/treespark_vllm
 cd /NVME2/liangyy/vllm
-set -euo pipefail
+set +e
+set +u
+set -o pipefail
 
 PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
 ASSETS=/NVME2/liangyy/TreeSpark
@@ -575,6 +584,11 @@ Python，因此某个内部阶段标记没有再次出现，也不能单凭这�
 `passes[*].worker_execution_state`：实际注意力后端、编译模块、目标/草稿图
 模式、捕获尺寸和编译计数都应与日志和时间线互相印证。generic 用例还应按
 7.2 的要求核对 `attention_builders` 中目标和草稿的构建路径及块大小。
+这些状态通过 `collective_rpc("get_model_runner_execution_state")` 读取，
+只传递方法名和普通数据，不需要开启 `VLLM_ALLOW_INSECURE_SERIALIZATION`。
+如果旧测速脚本在模型加载后出现 `Object of type <class 'function'> is not serializable`，
+说明状态读取失败，尚未进入该模式的测速；同步修复后的脚本和 worker 代码后，
+使用全新的结果目录重跑。不能将空的汇总表当作编译或图执行的测量结果。
 不同形状的预填充或
 不适合完整图的批次可能走分段图或回退；要确认正常解码确实用图，并记录回退
 发生在哪些输入上。若出现捕获错误、反复重新编译或始终回退，先定位原因，
@@ -590,7 +604,7 @@ Python，因此某个内部阶段标记没有再次出现，也不能单凭这�
 PERF_ROOT="$(mktemp -d "$ASSETS/runs/treespark_graph_perf_XXXXXXXX")"
 
 for execution in eager compile piecewise full; do
-  "$PY" -P -u benchmarks/benchmark_treespark.py \
+  if "$PY" -P -u benchmarks/benchmark_treespark.py \
     --target "$ASSETS/checkpoints/Qwen3-4B" \
     --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
     --data-dir "$ASSETS/eval_datasets" \
@@ -599,7 +613,14 @@ for execution in eager compile piecewise full; do
     --skip 8 --per-dataset 17 --max-new-tokens 150 \
     --batch-size 1 --warmup 1 --repeats 3 \
     --output "$PERF_ROOT/$execution" \
-    2>&1 | tee "$PERF_ROOT/$execution.log"
+    2>&1 | tee "$PERF_ROOT/$execution.log"; then
+    printf '完成：%s\n' "$execution"
+  else
+    status=$?
+    printf '失败：%s，退出码=%s；日志：%s\n' \
+      "$execution" "$status" "$PERF_ROOT/$execution.log"
+    break
+  fi
 done
 
 "$PY" -P -u benchmarks/benchmark_treespark.py \

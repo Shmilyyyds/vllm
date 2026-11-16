@@ -163,74 +163,6 @@ def frontend_config(llm) -> dict:
     }
 
 
-def worker_execution_state(worker) -> dict:
-    from dataclasses import asdict
-
-    from vllm.compilation.counter import compilation_counter
-    from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
-
-    runner = worker.model_runner
-    speculator = runner.speculator
-    draft_layers = getattr(speculator, "draft_attn_layer_names", set())
-
-    def graph_state(manager):
-        if manager is None:
-            return None
-        return {
-            "mode": manager.cudagraph_mode.name,
-            "captured_token_counts": manager.captured_token_counts(),
-        }
-
-    def backends(draft: bool) -> list[str]:
-        return sorted(
-            {
-                group.backend.get_name()
-                for groups in runner.attn_groups
-                for group in groups
-                if any((name in draft_layers) == draft for name in group.layer_names)
-            }
-        )
-
-    return {
-        "compilation_mode": runner.compilation_config.mode.name,
-        "async_scheduling": worker.vllm_config.scheduler_config.async_scheduling,
-        "target_compiled_submodule": has_compiled_submodule(runner.model),
-        "draft_compiled_submodule": (
-            has_compiled_submodule(speculator.model) if speculator is not None else None
-        ),
-        "target_attention_backends": backends(False),
-        "draft_attention_backends": backends(True),
-        "attention_builders": [
-            {
-                "backend": group.backend.get_name(),
-                "draft": all(name in draft_layers for name in group.layer_names),
-                "direct_build": getattr(builder, "direct_build", None),
-                "cache_block_size": getattr(builder, "block_size", None),
-                "q_block_size": getattr(builder, "q_block_size", None),
-                "kv_block_size": getattr(builder, "kv_block_size", None),
-            }
-            for groups in runner.attn_groups
-            for group in groups
-            for builder in group.metadata_builders
-        ],
-        "draft_sample_method": (
-            speculator.speculative_config.draft_sample_method
-            if speculator is not None else None
-        ),
-        "draft_topk": getattr(speculator, "_draft_topk", None),
-        "target_graph": graph_state(runner.cudagraph_manager),
-        "draft_graph": graph_state(
-            getattr(speculator, "query_cudagraph_manager", None)
-        ),
-        "compilation_counters": asdict(compilation_counter),
-        "note": (
-            "Worker-resolved configuration and capture state. Captured graphs "
-            "and compiled modules alone do not prove replay on measured inputs. "
-            "Use a separate diagnostic trace to confirm replay."
-        ),
-    }
-
-
 def engine_options(args, max_model_len: int) -> dict:
     options = dict(
         model=str(args.target),
@@ -411,7 +343,9 @@ def run_worker(args) -> None:
         ),
         "engine_options": options,
         "frontend_config": frontend_config(llm),
-        "worker_state_after_load": llm.collective_rpc(worker_execution_state),
+        "worker_state_after_load": llm.collective_rpc(
+            "get_model_runner_execution_state"
+        ),
         "profiling": {
             "profiler": args.profile,
             "stage_annotations_enabled": bool(args.profile),
@@ -463,7 +397,9 @@ def run_worker(args) -> None:
             "total_tokens": total,
             "requests": len(outputs),
             "tok_per_s": total / wall,
-            "worker_execution_state": llm.collective_rpc(worker_execution_state),
+            "worker_execution_state": llm.collective_rpc(
+                "get_model_runner_execution_state"
+            ),
             "request_wall_s": request_wall,
             "metrics": {key: after[key] - before[key] for key in METRICS},
         }

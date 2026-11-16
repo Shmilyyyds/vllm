@@ -1208,6 +1208,83 @@ class Worker(WorkerBase):
 
         return get_match_table()
 
+    def get_model_runner_execution_state(self) -> dict[str, Any]:
+        """Return V2 execution diagnostics as data safe for named collective RPC."""
+        from dataclasses import asdict
+
+        from vllm.compilation.counter import compilation_counter
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+        runner = self.model_runner
+        if not isinstance(runner, GPUModelRunner):
+            raise NotImplementedError(
+                "Execution state inspection requires the V2 runner"
+            )
+        speculator = runner.speculator
+        draft_layers = getattr(speculator, "draft_attn_layer_names", set())
+
+        def graph_state(manager):
+            if manager is None:
+                return None
+            return {
+                "mode": manager.cudagraph_mode.name,
+                "captured_token_counts": manager.captured_token_counts(),
+                "captured_full_graphs": len(manager.graphs),
+            }
+
+        def backends(draft: bool) -> list[str]:
+            return sorted(
+                {
+                    group.backend.get_name()
+                    for groups in runner.attn_groups
+                    for group in groups
+                    if any(
+                        (name in draft_layers) == draft for name in group.layer_names
+                    )
+                }
+            )
+
+        draft_model = getattr(speculator, "model", None)
+        return {
+            "compilation_mode": runner.compilation_config.mode.name,
+            "async_scheduling": self.vllm_config.scheduler_config.async_scheduling,
+            "target_compiled_submodule": has_compiled_submodule(runner.model),
+            "draft_compiled_submodule": (
+                has_compiled_submodule(draft_model) if draft_model is not None else None
+            ),
+            "target_attention_backends": backends(False),
+            "draft_attention_backends": backends(True),
+            "attention_builders": [
+                {
+                    "backend": group.backend.get_name(),
+                    "draft": all(name in draft_layers for name in group.layer_names),
+                    "direct_build": getattr(builder, "direct_build", None),
+                    "cache_block_size": getattr(builder, "block_size", None),
+                    "q_block_size": getattr(builder, "q_block_size", None),
+                    "kv_block_size": getattr(builder, "kv_block_size", None),
+                }
+                for groups in runner.attn_groups
+                for group in groups
+                for builder in group.metadata_builders
+            ],
+            "draft_sample_method": (
+                speculator.speculative_config.draft_sample_method
+                if speculator is not None
+                else None
+            ),
+            "draft_topk": getattr(speculator, "_draft_topk", None),
+            "target_graph": graph_state(runner.cudagraph_manager),
+            "draft_graph": graph_state(
+                getattr(speculator, "query_cudagraph_manager", None)
+            ),
+            "compilation_counters": asdict(compilation_counter),
+            "note": (
+                "Worker-resolved configuration and capture state. Captured graphs "
+                "and compiled modules alone do not prove replay on measured inputs. "
+                "Use a separate diagnostic trace to confirm replay."
+            ),
+        }
+
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
         """Get encoder timing stats from model runner."""
         return self.model_runner.get_encoder_timing_stats()

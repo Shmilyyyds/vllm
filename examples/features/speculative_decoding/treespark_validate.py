@@ -66,54 +66,16 @@ def read_metrics(llm) -> dict[str, int]:
     }
 
 
-def worker_execution_state(worker) -> dict:
-    runner = worker.model_runner
-    compilation = runner.vllm_config.compilation_config
-    draft_layers = getattr(runner.speculator, "draft_attn_layer_names", set())
-
-    def graph_state(manager):
-        if manager is None:
-            return None
-        return {
-            "mode": manager.cudagraph_mode.name,
-            "captured_full_graphs": len(manager.graphs),
-        }
-
-    return {
-        "compilation_mode": getattr(compilation.mode, "name", compilation.mode),
-        "target_graphs": graph_state(runner.cudagraph_manager),
-        "draft_graphs": graph_state(
-            getattr(runner.speculator, "query_cudagraph_manager", None)
-        ),
-        "attention_backends": sorted(
-            {
-                group.backend.get_name()
-                for groups in runner.attn_groups
-                for group in groups
-            }
-        ),
-        "draft_sample_method": (
-            runner.speculator.speculative_config.draft_sample_method
-            if runner.speculator is not None
-            else None
-        ),
-        "draft_topk": getattr(runner.speculator, "_draft_topk", None),
-        "attention_builders": [
-            {
-                "backend": group.backend.get_name(),
-                "draft": all(name in draft_layers for name in group.layer_names),
-                "direct_build": getattr(builder, "direct_build", None),
-                "cache_block_size": getattr(builder, "block_size", None),
-                "q_block_size": getattr(builder, "q_block_size", None),
-                "kv_block_size": getattr(builder, "kv_block_size", None),
-            }
-            for groups in runner.attn_groups
-            for group in groups
-            for builder in group.metadata_builders
-        ],
-        "async_scheduling": runner.vllm_config.scheduler_config.async_scheduling,
-        "note": "Worker configuration and capture state do not prove graph replay.",
-    }
+def read_worker_execution_state(llm) -> list[dict]:
+    states = llm.collective_rpc("get_model_runner_execution_state")
+    for state in states:
+        # Preserve the validation report's original field names.
+        state["target_graphs"] = state.pop("target_graph")
+        state["draft_graphs"] = state.pop("draft_graph")
+        state["attention_backends"] = sorted(
+            set(state["target_attention_backends"] + state["draft_attention_backends"])
+        )
+    return states
 
 
 def prepare_thinking_prompts(llm) -> tuple[list[dict], list[int]]:
@@ -342,7 +304,7 @@ def run_worker(args: argparse.Namespace) -> None:
             records.append(record)
         metrics = {key: after[key] - before[key] for key in METRICS}
         result["cases"][case] = {"outputs": records, "metrics": metrics}
-        result["worker_execution"] = llm.collective_rpc(worker_execution_state)
+        result["worker_execution"] = read_worker_execution_state(llm)
         write_json(args.output_dir / f"{args.worker}.json", result)
         print(f"DONE {args.worker}/{case}: {metrics}", flush=True)
 
