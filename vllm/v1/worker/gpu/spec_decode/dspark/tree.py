@@ -6,6 +6,7 @@ import heapq
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 import torch
 
@@ -28,6 +29,7 @@ class DraftTree:
     depths: list[int] = field(default_factory=list)
     # Recompute the exact conditional only for parents reached by verification.
     conditional: Callable[[int, int], torch.Tensor] | None = None
+    draft_sample_method: Literal["greedy", "probabilistic"] = "greedy"
 
     def attention_mask(self, count: int) -> list[list[bool]]:
         mask = [[False] * (count + 1) for _ in range(count + 1)]
@@ -50,8 +52,15 @@ def expand_tree(
     a: float,
     b: float,
     generator: torch.Generator,
+    *,
+    draft_sample_method: Literal["greedy", "probabilistic"] = "greedy",
 ) -> DraftTree:
-    tree = DraftTree(conditional=conditional if temperature else None)
+    """Expand ranked or sampled siblings without replacement at each parent."""
+    probabilistic = temperature > 0 and draft_sample_method == "probabilistic"
+    tree = DraftTree(
+        conditional=conditional if probabilistic else None,
+        draft_sample_method=draft_sample_method,
+    )
     cutoff = math.log(theta) if theta else -math.inf
     # (-log survival, insertion order, parent row, depth, token).
     # A token of None represents a stochastic sibling slot, before its draw.
@@ -79,10 +88,12 @@ def expand_tree(
         if depth > max_depth:
             return
         logits = conditional(depth - 1, token).float()
+        # Calibration uses the original scores, while the proposal law is
+        # either one-hot or temperature-scaled and is replayed by verify_tree.
         log_q = logits.log_softmax(dim=-1)
         k = min(max_children, logits.numel())
         values, ids = log_q.topk(k)
-        if not temperature:
+        if not probabilistic:
             for child, value in zip(ids.tolist(), values.tolist(), strict=True):
                 push(
                     survival[parent] + _log_acceptance(value, a, b),
@@ -132,7 +143,7 @@ def verify_tree(
     temperature: float,
     generator: torch.Generator,
 ) -> tuple[list[int], list[int]]:
-    """Return accepted node rows and output tokens, including the bonus token."""
+    """Verify processed target logits; return node rows and tokens with bonus."""
     children: list[list[int]] = [[] for _ in range(count + 1)]
     for child, parent in enumerate(tree.parents[:count], start=1):
         children[parent].append(child)
@@ -141,8 +152,15 @@ def verify_tree(
     row = 0
     while True:
         kids = children[row]
-        if not temperature:
-            token = int(target_logits[row].argmax())
+        if not temperature or tree.draft_sample_method == "greedy":
+            if not temperature:
+                token = int(target_logits[row].argmax())
+            else:
+                # Greedy siblings have successive one-hot proposal laws.
+                # Sampling p once and matching any child is exactly their
+                # sequential rejection/residual sampler, including fallback.
+                p = target_logits[row].float().softmax(dim=-1)
+                token = int(torch.multinomial(p, 1, generator=generator))
             accepted = next((i for i in kids if tree.tokens[i - 1] == token), None)
         else:
             p = target_logits[row].float().softmax(dim=-1)

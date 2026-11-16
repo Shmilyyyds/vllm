@@ -368,6 +368,7 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
     from torch._dynamo.testing import CompileCounterWithBackend
     from torch.nn.attention.flex_attention import flex_attention
 
+    from vllm.config import CUDAGraphMode
     from vllm.v1.attention.backends.flex_attention import get_kernel_options
 
     torch.manual_seed(42)
@@ -379,14 +380,16 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
         max_num_seqs=8,
         max_num_batched_tokens=128,
     )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.attention_config.flex_attn_kv_block_size = 16 if direct_build else 32
     builder = FlexAttentionMetadataBuilder(
         create_standard_kv_cache_spec(config), [], config, device
     )
-    builder.direct_build = direct_build
+    assert builder.direct_build == direct_build
     query = torch.randn(1, 2, 32, 64, device=device)
     key = torch.randn(1, 2, 640, 64, device=device)
     value = torch.randn_like(key)
-    kernel_options = get_kernel_options(query, 16, 16, direct_build)
+    kernel_options = get_kernel_options(query, 16, builder.kv_block_size, direct_build)
     counter = CompileCounterWithBackend("inductor")
     compiled_attention = torch.compile(flex_attention, backend=counter, fullgraph=True)
 
@@ -431,17 +434,260 @@ def test_flex_attention_request_count_changes_reuse_compiled_graph(direct_build)
         )
     assert counter.frame_count == 1
 
-    if direct_build:
-        torch.accelerator.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = attend(metadata)
-        for num_reqs in (8, 2, 1):
-            metadata = build_metadata(num_reqs)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = attend(metadata)
+    for num_reqs in (8, 2, 1):
+        metadata = build_metadata(num_reqs)
+        graph.replay()
+        torch.testing.assert_close(output, reference(num_reqs), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or TORCH_VERSION < DIRECT_BUILD_VERSION,
+    reason="CUDA and PyTorch >= 2.9 are required for these FlexAttention graphs",
+)
+@pytest.mark.parametrize("attention_kind", ["tree", "causal", "noncausal"])
+@pytest.mark.parametrize("direct_build", [True, False])
+@torch.inference_mode()
+def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
+    attention_kind, direct_build
+):
+    """A captured mask follows new pages, tree edges, and padded query rows."""
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.flex_attention import (
+        FlexAttentionBackend,
+        get_kernel_options,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import (
+        _prepare_dflash_inputs_to_capture,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
+    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
+    from vllm.v1.worker.utils import AttentionGroup
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    config = create_vllm_config(
+        max_model_len=64,
+        num_gpu_blocks=8,
+        max_num_seqs=1,
+        max_num_batched_tokens=16,
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    config.attention_config.flex_attn_kv_block_size = 16 if direct_build else 32
+    spec = create_standard_kv_cache_spec(config)
+    group = AttentionGroup(FlexAttentionBackend, ["attention"], spec, 0)
+    group.create_metadata_builders(config, device)
+    builder = group.get_metadata_builder()
+    assert builder.direct_build == direct_build
+    tree_inputs = TreeAttentionBuffers(1, 3, device, max_num_tokens=16)
+    is_tree = attention_kind == "tree"
+    causal = attention_kind != "noncausal"
+    if is_tree:
+        tree_inputs.bind([[group]], {"attention"})
+    kv_config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+    )
+    # Exercise the real draft capture metadata path, including its CPU lengths.
+    capture_state = _prepare_dflash_inputs_to_capture(
+        num_reqs=1,
+        num_tokens=4,
+        input_buffers=InputBuffers(1, 16, device),
+        block_tables=BlockTables([16], 1, 16, [4], device),
+        attn_groups=[[group]],
+        kv_cache_config=kv_config,
+        max_model_len=64,
+        skip_attn=False,
+        causal=causal,
+    )
+    assert capture_state.attn_metadata is not None
+    captured_metadata = capture_state.attn_metadata["attention"]
+    query = torch.zeros(1, 1, 4, 64, device=device)
+    key = torch.zeros(1, 1, 128, 64, device=device)
+    value = torch.randn_like(key)
+    compiled_attention = torch.compile(flex_attention, fullgraph=True)
+    kernel_options = get_kernel_options(query, 16, builder.kv_block_size, direct_build)
+
+    def attend():
+        return compiled_attention(
+            query,
+            key,
+            value,
+            block_mask=captured_metadata.block_mask,
+            kernel_options=kernel_options,
+        )
+
+    attend()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = attend()
+
+    pages = torch.tensor([5, 2, 7, 3], dtype=torch.int32, device=device)
+    chain = torch.ones(4, 4, dtype=torch.bool, device=device).tril()
+    branches = chain.clone()
+    branches[2, 1] = False
+    branches[3, 2] = False
+    reparented = branches.clone()
+    reparented[3, 1] = False
+    reparented[3, 2] = True
+    for seq_len, num_queries, visibility in (
+        (4, 4, None),
+        (20, 4, chain),
+        (36, 4, branches),
+        (36, 4, reparented),
+        (52, 4, branches),
+        (36, 3, reparented),
+        (20, 2, branches),
+        (4, 4, None),
+    ):
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=[seq_len], query_lens=[num_queries]),
+            16,
+            device,
+            max_block_idx=8,
+        )
+        # FULL graphs execute all four rows, including an empty padded suffix.
+        common.num_actual_tokens = 4
+        common.causal = causal
+        common.block_table_tensor.copy_(pages[: (seq_len + 15) // 16][None])
+        prefix_len = seq_len - num_queries
+        positions = torch.arange(4, device=device) + prefix_len
+        tree = None
+        if is_tree and visibility is not None:
+            tree = TreeSparkBatch(
+                trees={},
+                anchor_offsets=torch.zeros(1, dtype=torch.int64, device=device),
+                visibility=visibility[None],
+                positions=prefix_len + visibility.sum(dim=-1) - 1,
+                logit_depths=torch.zeros(4, dtype=torch.int32, device=device),
+                draft_path_rows=torch.zeros(4, 3, dtype=torch.int64, device=device),
+            )
+        tree_inputs.stage(tree, positions, num_actual_tokens=num_queries)
+        builder.build(0, common)
+        graph.replay()
+
+        logical_k = torch.arange(seq_len, device=device)
+        physical_k = pages[logical_k // 16].long() * 16 + logical_k % 16
+        visible = torch.ones(num_queries, seq_len, dtype=torch.bool, device=device)
+        if causal:
+            logical_q = prefix_len + torch.arange(num_queries, device=device)
+            visible = logical_k[None] <= logical_q[:, None]
+        if is_tree and visibility is not None:
+            visible[:, prefix_len:] = visibility[:num_queries, :num_queries]
+        mask = torch.zeros(4, 128, dtype=torch.bool, device=device)
+        mask[:num_queries, physical_k] = visible
+
+        def reference(mask=mask):
+            return torch.nn.functional.scaled_dot_product_attention(
+                query, key, value, attn_mask=mask
+            )
+
+        torch.testing.assert_close(output, reference(), atol=1e-4, rtol=1e-4)
+        if is_tree and seq_len == 36 and visibility is branches:
+            # Changing a sibling's value must leave the other branch unchanged.
+            previous = output.clone()
+            value[:, :, physical_k[prefix_len + 2]].add_(32)
             graph.replay()
             torch.testing.assert_close(
-                output, reference(num_reqs), atol=1e-4, rtol=1e-4
+                output[:, :, :2], previous[:, :, :2], atol=0, rtol=0
             )
+            assert not torch.equal(output[:, :, 2], previous[:, :, 2])
+            torch.testing.assert_close(output, reference(), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or TORCH_VERSION < DIRECT_BUILD_VERSION,
+    reason="CUDA and PyTorch >= 2.9 are required for these FlexAttention graphs",
+)
+@torch.inference_mode()
+def test_flex_generic_full_graph_refreshes_partial_and_full_block_lists():
+    """Replay follows blocks moving between partial, full, and unused lists."""
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends.flex_attention import get_kernel_options
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    config = create_vllm_config(
+        max_model_len=64,
+        num_gpu_blocks=8,
+        max_num_seqs=1,
+        max_num_batched_tokens=16,
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    # A kernel KV block covers two cache pages, which selects the generic path.
+    config.attention_config.flex_attn_kv_block_size = 32
+    builder = FlexAttentionMetadataBuilder(
+        create_standard_kv_cache_spec(config), [], config, device
+    )
+    assert not builder.direct_build
+    query = torch.zeros(1, 1, 16, 64, device=device)
+    key = torch.zeros(1, 1, 128, 64, device=device)
+    value = torch.randn_like(key)
+    compiled_attention = torch.compile(flex_attention, fullgraph=True)
+    kernel_options = get_kernel_options(query, 16, 32, False)
+
+    def build(seq_len, page_ids):
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=[seq_len], query_lens=[16]),
+            16,
+            device,
+            max_block_idx=8,
+        )
+        common.block_table_tensor.copy_(page_ids[: (seq_len + 15) // 16][None])
+        return builder.build(0, common)
+
+    pages = torch.tensor([4, 5, 2, 3], dtype=torch.int32, device=device)
+    metadata = build(16, pages)
+
+    def attend():
+        return compiled_attention(
+            query,
+            key,
+            value,
+            block_mask=metadata.block_mask,
+            kernel_options=kernel_options,
+        )
+
+    attend()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = attend()
+
+    for seq_len, page_ids, has_full_block in (
+        (64, [4, 5, 2, 3], True),
+        (32, [4, 5, 2, 3], False),
+        (64, [2, 3, 6, 7], True),
+        (16, [6, 7, 2, 3], False),
+    ):
+        pages.copy_(torch.tensor(page_ids, dtype=torch.int32, device=device))
+        updated = build(seq_len, pages)
+        assert updated.block_mask is not None
+        assert updated.block_mask.full_kv_num_blocks is not None
+        assert bool(updated.block_mask.full_kv_num_blocks.any()) == has_full_block
+        graph.replay()
+
+        logical_k = torch.arange(seq_len, device=device)
+        physical_k = pages[logical_k // 16].long() * 16 + logical_k % 16
+        logical_q = seq_len - 16 + torch.arange(16, device=device)
+        mask = torch.zeros(16, 128, dtype=torch.bool, device=device)
+        mask[:, physical_k] = logical_k[None] <= logical_q[:, None]
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            query, key, value, attn_mask=mask
+        )
+        torch.testing.assert_close(output, reference, atol=1e-4, rtol=1e-4)
 
 
 def test_physical_to_logical_mapping_handles_reused_blocks():

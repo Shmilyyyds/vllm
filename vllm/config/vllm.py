@@ -1679,7 +1679,6 @@ class VllmConfig:
 
         if self.speculative_config and self.speculative_config.treespark is not None:
             self._validate_treespark()
-            self.scheduler_config.async_scheduling = False
 
         # Async scheduling incompatibilities specific to the V1 model runner.
         v1_async_sched_incompat: str | None = None
@@ -3196,10 +3195,8 @@ class VllmConfig:
             raise ValueError("TreeSpark requires a CUDA device.")
         if model is None or model.hf_config.model_type != "qwen3":
             raise ValueError("TreeSpark currently requires a Qwen3 target.")
-        if not model.enforce_eager or not self.use_v2_model_runner:
-            raise ValueError("TreeSpark requires --enforce-eager and Model Runner V2.")
-        if self.scheduler_config.async_scheduling:
-            raise ValueError("TreeSpark requires synchronous scheduling.")
+        if not self.use_v2_model_runner:
+            raise ValueError("TreeSpark requires Model Runner V2.")
         if (
             parallel.pipeline_parallel_size != 1
             or parallel.tensor_parallel_size != 1
@@ -3212,8 +3209,6 @@ class VllmConfig:
         if (
             spec.enable_adaptive_verification
             or spec.uses_dynamic_speculative_decoding()
-            or spec.dspark_draft_topk is not None
-            or getattr(spec.draft_model_config.hf_config, "dspark_draft_topk", None)
             or spec.rejection_sample_method != "standard"
         ):
             raise ValueError(

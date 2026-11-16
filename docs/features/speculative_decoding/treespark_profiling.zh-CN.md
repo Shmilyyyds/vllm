@@ -209,7 +209,7 @@ DSpark 方法、草稿模型、7 个候选、提示词、随机种子和停止�
 这轮测试测量 `enforce_eager` 这一开关的整体影响，它同时改变模型级编译和
 CUDA Graph 设置，不能单独归因于其中一个。`native_dspark_eager` 不启用树算法。
 
-将本地这两个文件通过 Git 同步到服务器后，在服务器 Bash 中执行：
+将本地改动通过 Git 同步到服务器后，在服务器 Bash 中执行：
 
 ```bash
 conda activate /NVME2/liangyy/envs/treespark_vllm
@@ -266,3 +266,365 @@ worker 也可能调整 CUDA Graph 模式。保留完整 `run.log`，检查两个
 
 分析时提供整个 `RUN_ROOT`，至少包括 `results/summary.md`、`results/summary.json`、
 三个模式的结果 JSON 和 `run.log`。
+
+## 7. 编译与 CUDA Graph 接入后的服务器验收
+
+下面是待在服务器执行的验收流程，不代表已经通过 GPU 验证。先验证输出，再
+确认真实请求使用了图回放，最后测量吞吐。适用范围是当前 Qwen3、单张 NVIDIA
+GPU、FlexAttention 配置。默认使用同步调度，另设异步调度验收组；通过这些
+检查不等于已经完成
+[全部 DSpark 功能适配](treespark_parity.md)。
+
+`--execution` 的默认值仍为 `eager`。验证脚本和 benchmark 使用以下四组设置：
+
+| 参数值 | 模型级编译 | 请求的 CUDA Graph 模式 |
+| --- | --- | --- |
+| `eager` | `enforce_eager=True` | 关闭 |
+| `compile` | `VLLM_COMPILE` | `NONE`，单独检查模型编译 |
+| `piecewise` | `VLLM_COMPILE` | `PIECEWISE` |
+| `full` | `VLLM_COMPILE` | `FULL_AND_PIECEWISE`，解码优先完整图，预填充分段图 |
+
+表格描述的是传入设置。实际目标模型和草稿模型采用什么模式，还要检查 worker
+状态和生成时间线；`full` 也不表示 Python 构树、验证和 KV 整理全部装进一张图。
+direct 和 generic block-mask builder 的完整图路径都已实现，**待服务器验证**。
+generic 路径现在会把“部分可见块”和“整块可见块”的索引、计数一起更新到固定
+缓冲区，再由已捕获的图读取；构造这些列表仍在图外完成，还需要额外缓冲区显存。
+新增的草稿采样策略和草稿 top-k 投影也处于“已实现、待服务器验证”状态。
+单设备异步调度也已实现，**待服务器验证**。调度器预留 M 个节点位置，worker
+只验证实际生成的 K 个节点；多出的 M−K 个位置必须回滚，不能计入提议节点数。
+空树仍生成一个普通目标 token。结构化输出和思考预算请求仍走普通目标解码，
+与树请求混合运行也不代表这些约束已经支持树验证。Python 构树和验证中的同步
+仍然存在，开启异步调度本身不能证明吞吐提升。
+
+### 7.1. 准备环境并运行小检查
+
+在 Git 同步完成后，进入服务器仓库执行：
+
+```bash
+conda activate /NVME2/liangyy/envs/treespark_vllm
+cd /NVME2/liangyy/vllm
+set -euo pipefail
+
+PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
+ASSETS=/NVME2/liangyy/TreeSpark
+export CUDA_VISIBLE_DEVICES=0
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_USE_V2_MODEL_RUNNER=1
+mkdir -p "$ASSETS/runs"
+
+"$PY" -P -c 'import vllm, torch; print(vllm.__file__); print(torch.__version__); print(torch.cuda.get_device_name())'
+"$PY" -P examples/features/speculative_decoding/treespark_validate.py --help
+"$PY" -P benchmarks/benchmark_treespark.py --help
+
+VERIFY_ROOT="$(mktemp -d "$ASSETS/runs/treespark_graph_verify_XXXXXXXX")"
+printf '验证目录：%s\n' "$VERIFY_ROOT"
+git rev-parse HEAD > "$VERIFY_ROOT/commit.txt"
+git status --short > "$VERIFY_ROOT/git-status.txt"
+
+"$PY" -P -m pytest tests/v1/spec_decode/test_treespark.py -v \
+  2>&1 | tee "$VERIFY_ROOT/unit-tests.log"
+
+"$PY" -P -m pytest tests/v1/core/test_async_scheduler.py -v \
+  2>&1 | tee "$VERIFY_ROOT/async-scheduler-tests.log"
+
+"$PY" -P -m pytest -v \
+  tests/kernels/test_flex_attention.py::test_flex_full_graph_replay_refreshes_context_and_tree_mask \
+  tests/kernels/test_flex_attention.py::test_flex_generic_full_graph_refreshes_partial_and_full_block_lists \
+  tests/kernels/test_flex_attention.py::test_flex_attention_request_count_changes_reuse_compiled_graph \
+  2>&1 | tee "$VERIFY_ROOT/flex-graph-tests.log"
+
+"$PY" -P -u examples/features/speculative_decoding/treespark_validate.py \
+  --target "$ASSETS/checkpoints/Qwen3-4B" \
+  --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+  --execution eager --max-tokens 8 \
+  --max-nodes 7 --max-children 1 --theta 0 \
+  --output-dir "$VERIFY_ROOT/smoke-eager" \
+  2>&1 | tee "$VERIFY_ROOT/smoke-eager.log"
+```
+
+`vllm.__file__` 必须指向刚同步的仓库，两份帮助都应包含 `--execution`、
+`--async-scheduling` 和 `--generic-attention`。调度器检查同时覆盖共享的原生
+异步行为、预留位置回滚和真实节点计数，但不能代替完整模型的异步运行验证。
+单元测试包含真实 CUDA Graph 回放的小张量检查，但不加载完整模型；后面的
+FlexAttention 回归共有以下 9 个参数用例，都应为 `PASSED`：
+
+- direct/generic × 树注意力/普通因果/非因果，共 6 项；检查上下文跨页增长、
+  同宽不同树，以及保留树结构时真实行数从 4 减到 3、2 的补齐行回放。
+- generic 的部分块与完整块相互切换、物理页重新映射，共 1 项。
+- direct/generic 在同一捕获尺寸内改变请求数，共 2 项。
+
+因环境条件而 `SKIPPED` 不算覆盖。验证脚本才检查完整模型输出。任何一步失败
+都先保留日志并处理，不把后续测速成功当作正确性检查的替代。
+
+### 7.2. 四种执行方式分别与 eager 对照
+
+在同一个 Bash 会话中定义函数，随后运行默认的多分支树用例。每次验证都会用
+独立进程分别运行 `target`、`dspark`、`treespark`，每个模式包含 4 条固定提示词
+和两组采样参数：greedy，以及 `temperature=0.8, top_k=1`。
+
+```bash
+run_validation_case() {
+  local case_name="$1"
+  shift
+  mkdir "$VERIFY_ROOT/$case_name"
+  local execution
+  for execution in eager compile piecewise full; do
+    local -a reference=()
+    if [ "$execution" != eager ]; then
+      reference=(--reference-dir "$VERIFY_ROOT/$case_name/eager")
+    fi
+    "$PY" -P -u examples/features/speculative_decoding/treespark_validate.py \
+      --target "$ASSETS/checkpoints/Qwen3-4B" \
+      --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+      --execution "$execution" \
+      "${reference[@]}" "$@" \
+      --output-dir "$VERIFY_ROOT/$case_name/$execution" \
+      2>&1 | tee "$VERIFY_ROOT/$case_name/$execution.log"
+  done
+}
+
+run_validation_case default
+
+run_validation_case generic --generic-attention
+
+run_validation_case async --async-scheduling
+
+run_validation_case async-generic --async-scheduling --generic-attention
+
+run_validation_case async-empty --async-scheduling --theta 1
+
+run_validation_case async-topk1 --async-scheduling --draft-topk 1
+```
+
+默认用例是 64 个输出 token、最多 16 个树节点、每个节点最多 3 个孩子，
+`theta=0`，忽略 EOS。它会检查两层对照：当前执行方式下 DSpark/TreeSpark 与
+目标模型一致，以及优化后的每个模式与**同模式的 eager 输出**一致。例如
+`full/treespark.json` 对照 `eager/treespark.json`，而不是只看 full 下三个模式
+是否同时产生了相同结果。
+
+`generic` 这一组显式设置 `block_size=16` 和
+`attention_config.flex_attn_kv_block_size=32`，目标和草稿都选择 FlexAttention。
+它也会先运行自己的 eager 基线，随后检查 compile、piecewise、full。必须确认
+worker 的实际目标和草稿后端均为 `FLEX_ATTENTION`。还要检查记录的
+`attention_builders`：目标项的 `draft=false`，草稿项的 `draft=true`；两类项
+都应为 `direct_build=false`、`cache_block_size=16`、`kv_block_size=32`。
+仅设置目标后端而让草稿自动选择，或者仅看见 FlexAttention 名称，都不能证明
+generic 草稿路径已经覆盖。直接构造 `LLM` 时，对应的关键配置为：
+
+```python
+from vllm import LLM
+
+llm = LLM(
+    model="/NVME2/liangyy/TreeSpark/checkpoints/Qwen3-4B",
+    dtype="bfloat16",
+    enforce_eager=False,
+    async_scheduling=False,
+    block_size=16,
+    attention_config={
+        "backend": "FLEX_ATTENTION",
+        "flex_attn_kv_block_size": 32,
+    },
+    compilation_config={
+        "mode": "VLLM_COMPILE",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+    },
+    max_model_len=512,
+    max_num_seqs=2,
+    max_num_batched_tokens=128,
+    speculative_config={
+        "method": "dspark",
+        "model": "/NVME2/liangyy/TreeSpark/checkpoints/dspark_qwen3_4b_block7",
+        "num_speculative_tokens": 7,
+        "attention_backend": "FLEX_ATTENTION",
+        "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+    },
+)
+```
+
+这段配置用于说明如何选中路径；只启动成功并不代表验收通过。输出、logprob、
+实际树活动和真实请求的图回放仍按本节流程检查。同步的 direct/generic 验收
+不能代替异步调度验收。
+
+`async` 和 `async-generic` 分别检查默认和 generic 注意力下的异步路径。
+每组都先生成自己的异步 eager 结果，再与同组的 compile、piecewise、full
+比较；不能拿同步 eager 目录替代。检查 `worker_execution.async_scheduling`
+确实为 `true`，验证脚本也会拒绝实际设置与请求设置不一致的运行。
+
+`async-empty` 使用 `theta=1` 强制空树，检查预留了节点位置却没有实际节点时，
+输出仍与目标模型一致、位置正确回滚。TreeSpark 指标中的 `draft_rounds` 应大于
+0，`verified_nodes` 和 `accepted_tokens` 应为 0。`async-topk1` 使用草稿
+`top-k=1`，实际提议只沿单个分支展开，检查最多预留 16 个位置而只使用至多
+7 个节点时的处理；TreeSpark 指标应满足
+`0 < verified_nodes <= 7 * draft_rounds`。这两组不要求平均树宽超过 7，
+也不能替代 `async` 默认宽树组的覆盖证据。默认 64-token 验证会将这两种预期
+树形写入 `coverage.expected_tree_shape` 并检查对应节点计数；仍应保留指标与
+输出比较的完整记录。
+
+查看各目录的 `comparison.json` 和日志中的 `PASS`/`FAIL`：
+
+- `passed` 必须为 `true`，输入 token、输出 token 和终止原因要一致；已输出
+  token 的原始 logprob 使用原有绝对误差上限 `0.1`，不要为通过测试而放宽。
+- `comparisons` 中优化模式应有 `reference="eager_same_mode"` 的记录。
+- 默认用例的 `coverage` 还要求实际进行推测、接受候选，并且 TreeSpark 平均
+  每轮验证节点数超过 7。只退回普通解码而得到相同文本，不能算树功能通过。
+- `worker_execution` 记录模型编译模式、目标/草稿图模式、捕获图数量和注意力
+  后端；其中 `attention_builders` 用于核对实际 direct/generic 路径和块大小。
+  `async_scheduling` 用于核对实际调度方式。它证明 worker 的状态，不能单独
+  证明实际生成使用了图回放或调度工作确实发生重叠。
+
+`top_k=1` 只保留一个可能输出的 token。这一用例会经过随机验证代码，但仍不能
+证明一般随机采样的分布正确，也不替代模型准确率评估。出现差异时，保存第一处
+不一致的 prompt、token 和对应配置，再判断是实现错误还是需要专项数值分析。
+
+### 7.3. 检查输出上限和 EOS
+
+默认用例通过后，继续在同一会话执行。每个边界用例都会先生成自己的 eager
+基线，避免将不同输出上限或 EOS 设置的结果混在一起比较：
+
+```bash
+for max_tokens in 1 7 8; do
+  run_validation_case "cap-$max_tokens" --max-tokens "$max_tokens"
+done
+
+run_validation_case eos --max-tokens 256 --respect-eos
+
+run_validation_case chain7 --max-tokens 64 \
+  --max-nodes 7 --max-children 1 --theta 0
+
+run_validation_case adaptive --max-tokens 64 \
+  --max-nodes 64 --max-children 8 --theta 0.05
+
+run_validation_case draft-probabilistic --draft-sample-method probabilistic
+
+run_validation_case draft-topk-greedy \
+  --draft-sample-method greedy --draft-topk 32
+
+run_validation_case draft-topk-probabilistic \
+  --draft-sample-method probabilistic --draft-topk 32
+```
+
+1 token 检查几乎来不及推测就结束的请求；7 和 8 token 检查输出上限附近的
+候选截断。较短或提前结束的请求可能没有完整推测轮次，所以这些自定义用例
+只报告推测覆盖率，不强制满足默认用例的宽树要求。它们通过后，仍要保留
+7.2 中确实执行过多分支验证的证据。
+
+EOS 用例要同时查看输出记录的 `finish_reason` 和 `stop_reason`。如果所有请求
+都仍以 `length` 结束，只能说明启用 EOS 的配置能够运行，不能宣称已经覆盖
+“提前遇到 EOS”这一行为；需要补充会实际生成 EOS 的请求。自适应用例用来
+改变树宽和分支，其参数也不替代后面的正式数据集测试。
+
+后三组检查新增的草稿策略与 top-k 投影。`--draft-topk 32` 约束草稿的 Markov
+投影候选集合，与验证用例中目标采样的 `top_k=1` 是两个不同设置。它们仍属于
+确定目标分布的回归测试，不能替代一般随机分布检验或模型准确率评估。
+
+### 7.4. 用短时间线确认真实回放
+
+正确性通过后，再诊断 `full`。下面使用 Nsight Systems，参数含义与第 3、4 节
+相同；没有 `nsys` 时，可使用第 2 节的 PyTorch 路线并添加 `--execution full`。
+以下命令默认检查 direct 路径。要检查 generic，使用新的 `TRACE_ROOT`，并在
+benchmark 命令中加 `--generic-attention`；两组时间线和日志分别保存。
+
+```bash
+TRACE_ROOT="$(mktemp -d "$ASSETS/runs/treespark_graph_trace_XXXXXXXX")"
+mkdir "$TRACE_ROOT/reports"
+
+for mode in dspark chain7 adapt0.05; do
+  nsys profile \
+    --trace=cuda,nvtx,osrt \
+    --sample=none --cpuctxsw=none \
+    --trace-fork-before-exec=true \
+    --cuda-graph-trace=node \
+    --capture-range=cudaProfilerApi \
+    --capture-range-end=repeat \
+    --output="$TRACE_ROOT/reports/$mode" \
+    "$PY" -P -u benchmarks/benchmark_treespark.py \
+      --target "$ASSETS/checkpoints/Qwen3-4B" \
+      --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+      --data-dir "$ASSETS/eval_datasets" \
+      --modes "$mode" --execution full \
+      --skip 8 --per-dataset 1 --max-new-tokens 150 \
+      --batch-size 1 --warmup 1 --repeats 1 \
+      --profile cuda --profile-requests 1 \
+      --profile-delay 2 --profile-steps 20 \
+      --output "$TRACE_ROOT/$mode" \
+    2>&1 | tee "$TRACE_ROOT/$mode.log"
+done
+
+for report in "$TRACE_ROOT"/reports/*.nsys-rep; do
+  nsys stats \
+    --report nvtx_sum,cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum \
+    "$report" > "${report%.nsys-rep}.stats.txt"
+done
+```
+
+在真实生成区间查找 `cudaGraphLaunch`，结合 `target.forward`、`draft.generate`
+和 GPU 工作的对应关系，分别判断目标模型与草稿模型是否回放。只看到启动时
+捕获图，或者显存估算时的临时捕获，不算通过。图回放不会重新执行图内部的
+Python，因此某个内部阶段标记没有再次出现，也不能单凭这一点判定漏执行。
+
+检查每个模式 JSON 的 `worker_state_after_load` 和
+`passes[*].worker_execution_state`：实际注意力后端、编译模块、目标/草稿图
+模式、捕获尺寸和编译计数都应与日志和时间线互相印证。generic 用例还应按
+7.2 的要求核对 `attention_builders` 中目标和草稿的构建路径及块大小。
+不同形状的预填充或
+不适合完整图的批次可能走分段图或回退；要确认正常解码确实用图，并记录回退
+发生在哪些输入上。若出现捕获错误、反复重新编译或始终回退，先定位原因，
+不要删除报错或改回 eager 后将这组结果当作 full 的性能。
+
+### 7.5. 关闭分析器后正式测速
+
+前面检查通过后，使用全新进程、全新目录，不带 `--profile`，也不用 `nsys`
+包裹。四组只改变执行方式，保持 FlexAttention、同步调度、102 条请求、每条
+最多 150 个新 token、batch size 1、一次预热和三次测量一致：
+
+```bash
+PERF_ROOT="$(mktemp -d "$ASSETS/runs/treespark_graph_perf_XXXXXXXX")"
+
+for execution in eager compile piecewise full; do
+  "$PY" -P -u benchmarks/benchmark_treespark.py \
+    --target "$ASSETS/checkpoints/Qwen3-4B" \
+    --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+    --data-dir "$ASSETS/eval_datasets" \
+    --modes dspark chain7 adapt0.02 adapt0.05 \
+    --execution "$execution" \
+    --skip 8 --per-dataset 17 --max-new-tokens 150 \
+    --batch-size 1 --warmup 1 --repeats 3 \
+    --output "$PERF_ROOT/$execution" \
+    2>&1 | tee "$PERF_ROOT/$execution.log"
+done
+
+"$PY" -P -u benchmarks/benchmark_treespark.py \
+  --target "$ASSETS/checkpoints/Qwen3-4B" \
+  --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" \
+  --data-dir "$ASSETS/eval_datasets" \
+  --modes native_dspark native_dspark_eager \
+  --skip 8 --per-dataset 17 --max-new-tokens 150 \
+  --batch-size 1 --warmup 1 --repeats 3 \
+  --output "$PERF_ROOT/native" \
+  2>&1 | tee "$PERF_ROOT/native.log"
+```
+
+`--execution` 只控制 `ar/dspark/chain7/adapt*`；`native_*` 保持各自原有配置，
+所以 native 基线单独跑一组。不要将这次 `full` 与上次旧提交的 eager 数字当作
+严格消融；以上四组的代码、模型和测试数据必须相同。
+
+generic 的正式测量也要使用新的 `PERF_ROOT`，并给四个 `--execution` 运行都加
+`--generic-attention`，保持同一路径的 eager 对照。单独记录 generic 构建掩码
+的图外开销和缓冲区显存，不把通过图回放检查直接写成吞吐提升。
+
+异步调度的时间线和正式测量也使用独立目录，并在对应命令中加
+`--async-scheduling`；generic 异步组同时保留 `--generic-attention`。
+四种执行方式都使用同一调度设置，再单独比较相同执行方式的同步与异步结果。
+仍需保留构树、验证期间的 CPU/GPU 等待时间，不能因为配置为异步就忽略这些
+开销；本节默认的同步测量结果不能直接充当异步性能结论。
+
+分析时先比较同一模式从 eager 到 compile、piecewise、full 的变化，再比较
+同一执行方式下 DSpark 与 TreeSpark 的差距。保留每个 pass 的实际输出数、
+耗时、接受数和节点数；节点增多而接受数没有相应增加时，图加速也可能无法
+抵消额外计算。首次编译/捕获耗时及显存占用应单独记录，不能混入预热后的
+tokens/s，也不能因为稳态更快而省略启动成本。
+
+将 `VERIFY_ROOT`、`TRACE_ROOT` 和 `PERF_ROOT` 三个目录完整保存。正确性结果、
+真实回放证据、关闭分析器后的吞吐分别回答不同问题，缺少其中一项都不能
+得出“TreeSpark 已完整接入编译和 CUDA Graph，并获得了多少加速”的结论。

@@ -11,6 +11,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.profiler.benchmark import profiled
 from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -33,6 +34,49 @@ def _generator(
     return torch.Generator(device=device).manual_seed(key)
 
 
+class TreeSparkDraftLogits:
+    """Fixed-address graph output, with validity managed outside graph replay."""
+
+    def __init__(self, max_num_reqs: int):
+        self.max_num_reqs = max_num_reqs
+        self.values: torch.Tensor | None = None
+        self.num_valid_reqs = 0
+
+    def store(self, logits: torch.Tensor) -> None:
+        if logits.ndim != 3 or logits.shape[0] > self.max_num_reqs:
+            raise ValueError("TreeSpark draft logits exceed the request capacity")
+        if self.values is None:
+            if logits.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "TreeSpark draft logits must be warmed up before capture"
+                )
+            self.values = logits.new_empty((self.max_num_reqs, *logits.shape[1:]))
+        elif (
+            self.values.shape[1:] != logits.shape[1:]
+            or self.values.dtype != logits.dtype
+            or self.values.device != logits.device
+        ):
+            raise ValueError("TreeSpark draft logits changed their layout")
+        self.values[: logits.shape[0]].copy_(logits)
+
+    def reset(self) -> None:
+        self.num_valid_reqs = 0
+
+    def mark_valid(self, num_reqs: int) -> None:
+        if self.values is None or not 0 < num_reqs <= self.max_num_reqs:
+            raise ValueError("TreeSpark draft logits have no output for this batch")
+        self.num_valid_reqs = num_reqs
+
+    def consume(self, num_reqs: int) -> torch.Tensor | None:
+        num_valid_reqs, self.num_valid_reqs = self.num_valid_reqs, 0
+        if num_valid_reqs == 0:
+            return None
+        if num_valid_reqs != num_reqs:
+            raise ValueError("TreeSpark draft logits belong to a different batch")
+        assert self.values is not None
+        return self.values[:num_reqs]
+
+
 @dataclass
 class TreeSparkBatch:
     trees: dict[int, DraftTree]
@@ -42,8 +86,82 @@ class TreeSparkBatch:
     positions: torch.Tensor
     logit_depths: torch.Tensor
     draft_path_rows: torch.Tensor
+    valid_node_counts: dict[int, int] = field(default_factory=dict)
     accepted_src: list[int] = field(default_factory=list)
     accepted_dst: list[int] = field(default_factory=list)
+
+    @classmethod
+    def prepare(
+        cls,
+        batch: InputBatch,
+        proposals: dict[str, DraftTree],
+        scheduled: dict[str, list[int]],
+        max_depth: int,
+        *,
+        async_scheduling: bool,
+    ) -> "TreeSparkBatch | None":
+        reserved_counts = [len(scheduled.get(req, ())) for req in batch.req_ids]
+        width = max(reserved_counts, default=0) + 1
+        if width == 1:
+            return None
+        masks = torch.zeros((batch.num_reqs, width, width), dtype=torch.bool)
+        offsets = [-1] * batch.num_reqs
+        trees = {}
+        valid_node_counts = {}
+        positions = batch.positions.clone()
+        num_logits = len(batch.logits_indices)
+        depths = torch.zeros(num_logits, dtype=torch.int32)
+        paths = torch.zeros((num_logits, max_depth), dtype=torch.int64)
+        for i, (req_id, reserved) in enumerate(
+            zip(batch.req_ids, reserved_counts, strict=True)
+        ):
+            if not reserved:
+                continue
+            tokens = scheduled[req_id]
+            tree = proposals.get(req_id)
+            placeholders = async_scheduling and all(token == -1 for token in tokens)
+            if not placeholders and (tree is None or tokens != tree.tokens[:reserved]):
+                raise RuntimeError(
+                    "Scheduled TreeSpark nodes do not match the proposal"
+                )
+            count = min(reserved, len(tree.tokens)) if tree is not None else 0
+            valid_node_counts[i] = count
+            begin, end = map(int, batch.query_start_loc_np[i : i + 2])
+            anchor = end - reserved - 1
+            if anchor < begin:
+                raise RuntimeError("TreeSpark reserved nodes have no anchor row")
+            start, logit_end = map(int, batch.cu_num_logits_np[i : i + 2])
+            if logit_end - start != reserved + 1:
+                raise RuntimeError("TreeSpark logits do not match reserved nodes")
+            offsets[i] = anchor - begin
+            # Unused slots must not inherit stale depths or see sibling KV.
+            positions[anchor + 1 : end] = positions[anchor]
+            masks[i, : reserved + 1, 0] = True
+            if count:
+                assert tree is not None
+                positions[anchor + 1 : anchor + count + 1] += torch.tensor(
+                    tree.depths[:count], device=positions.device
+                )
+                visibility = tree.attention_mask(count)
+                masks[i, : count + 1, : count + 1] = torch.tensor(visibility)
+                depths[start + 1 : start + count + 1] = torch.tensor(
+                    tree.depths[:count]
+                )
+                for node in range(1, count + 1):
+                    path_rows = [
+                        start + j for j in range(1, node + 1) if visibility[node][j]
+                    ]
+                    paths[start + node, : len(path_rows)] = torch.tensor(path_rows)
+                trees[i] = tree
+        return cls(
+            trees=trees,
+            anchor_offsets=torch.tensor(offsets, device=positions.device),
+            visibility=masks.to(positions.device),
+            positions=positions,
+            logit_depths=depths.to(positions.device),
+            draft_path_rows=paths.to(positions.device),
+            valid_node_counts=valid_node_counts,
+        )
 
     @profiled("treespark.verify_batch")
     def verify(
@@ -95,9 +213,9 @@ class TreeSparkBatch:
             else:
                 path, tokens = verify_tree(
                     tree,
-                    end - start - 1,
+                    self.valid_node_counts[req],
                     anchors[req],
-                    processed[start:end],
+                    processed[start : start + self.valid_node_counts[req] + 1],
                     float(states.temperature.np[slot]),
                     _generator(
                         logits.device,
@@ -199,7 +317,51 @@ class TreeSparkSpeculator(DSparkSpeculator):
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
         self.trees: dict[str, DraftTree] = {}
         self.latest_drafts: DraftTokenIds | None = None
-        self._base_logits: torch.Tensor | None = None
+        self._base_logits = TreeSparkDraftLogits(self.max_num_reqs)
+
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        self._base_logits.reset()
+        draft_tokens = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        if not dummy_run and not is_profile and num_speculative_tokens != 0:
+            self._base_logits.mark_valid(input_batch.num_reqs)
+        return draft_tokens
 
     @profiled("draft.generate")
     def _generate_draft(
@@ -219,17 +381,35 @@ class TreeSparkSpeculator(DSparkSpeculator):
             cudagraph_runtime_mode,
         )
         indices = self.sample_indices[: num_reqs * self.num_speculative_steps]
-        self._base_logits = self.model.compute_draft_logits(hidden[indices]).view(
+        logits = self.model.compute_draft_logits(hidden[indices]).view(
             num_reqs, self.num_speculative_steps, -1
         )
+        self._base_logits.store(logits)
 
-    def _conditional(self, base: torch.Tensor, depth: int, token: int) -> torch.Tensor:
+    def _conditional(
+        self,
+        base: torch.Tensor,
+        depth: int,
+        token: int,
+        candidates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         parent = torch.tensor([token], device=base.device)
-        logits = base[depth : depth + 1] + self.model.markov_bias(
-            self.model.markov_embed(parent)
-        )
-        if hasattr(self.model, "apply_output_logit_transform"):
-            logits = self.model.apply_output_logit_transform(logits)
+        markov_embed = self.model.markov_embed(parent)
+        if candidates is None:
+            logits = base[depth : depth + 1] + self.model.markov_bias(markov_embed)
+            if hasattr(self.model, "apply_output_logit_transform"):
+                logits = self.model.apply_output_logit_transform(logits)
+        else:
+            # Native DSpark chooses base-logit candidates before applying the
+            # parent-dependent bias. Each tree parent uses that same support.
+            values, indices = candidates
+            logits = base.new_full((1, base.shape[-1]), -torch.inf)
+            logits = self.model.apply_markov_bias_gathered(
+                markov_embed,
+                logits,
+                values[depth : depth + 1],
+                indices[depth : depth + 1],
+            )
         if self.model.draft_id_to_target_id is not None:
             ids = self.model.map_draft_to_target(
                 torch.arange(logits.shape[-1], device=logits.device)
@@ -243,11 +423,12 @@ class TreeSparkSpeculator(DSparkSpeculator):
         self, batch: InputBatch, sampler: Sampler, num_sampled: torch.Tensor
     ) -> torch.Tensor:
         config = self.tree_config
+        draft_sample_method = self.speculative_config.draft_sample_method
         result = torch.zeros(
             (batch.num_reqs, config.max_nodes), dtype=torch.int64, device=self.device
         )
         drafts: list[list[int]] = []
-        base_logits, self._base_logits = self._base_logits, None
+        base_logits = self._base_logits.consume(batch.num_reqs)
         sampled = num_sampled.tolist()
         anchors = self.input_buffers.input_ids[self._anchor_idx[: batch.num_reqs]]
         anchors = anchors.tolist()
@@ -263,13 +444,24 @@ class TreeSparkSpeculator(DSparkSpeculator):
                 temperature = float(sampler.sampling_states.temperature.np[slot])
                 # Retained stochastic proposals must not pin other requests'
                 # logits from the same batch.
-                base = base_logits[i].clone() if temperature else base_logits[i]
+                probabilistic = (
+                    temperature > 0 and draft_sample_method == "probabilistic"
+                )
+                base = base_logits[i].clone() if probabilistic else base_logits[i]
+                candidates = (
+                    base.topk(self._draft_topk, dim=-1)
+                    if self._draft_topk is not None
+                    else None
+                )
                 max_children, theta = config.policy(load, temperature)
 
                 def conditional(
-                    depth: int, token: int, base: torch.Tensor = base
+                    depth: int,
+                    token: int,
+                    base: torch.Tensor = base,
+                    candidates: tuple[torch.Tensor, torch.Tensor] | None = candidates,
                 ) -> torch.Tensor:
-                    return self._conditional(base, depth, token)
+                    return self._conditional(base, depth, token, candidates)
 
                 tree = expand_tree(
                     anchors[i],
@@ -287,13 +479,14 @@ class TreeSparkSpeculator(DSparkSpeculator):
                         sample_pos[i],
                         drafting=True,
                     ),
+                    draft_sample_method=draft_sample_method,
                 )
             if tree.tokens:
                 self.trees[req_id] = tree
                 result[i, : len(tree.tokens)] = torch.tensor(
                     tree.tokens, device=self.device
                 )
-            drafts.append(tree.tokens)
+            drafts.append(tree.tokens.copy())
         self.latest_drafts = DraftTokenIds(batch.req_ids, drafts)
         return result
 
@@ -301,53 +494,10 @@ class TreeSparkSpeculator(DSparkSpeculator):
     def prepare_tree_batch(
         self, batch: InputBatch, scheduled: dict[str, list[int]]
     ) -> TreeSparkBatch | None:
-        if not scheduled:
-            return None
-        width = max(map(len, scheduled.values())) + 1
-        masks = torch.zeros((batch.num_reqs, width, width), dtype=torch.bool)
-        offsets = [-1] * batch.num_reqs
-        trees = {}
-        positions = batch.positions.clone()
-        num_logits = len(batch.logits_indices)
-        depths = torch.zeros(num_logits, dtype=torch.int32)
-        paths = torch.zeros(
-            (num_logits, self.num_speculative_steps), dtype=torch.int64
-        )
-        for i, req_id in enumerate(batch.req_ids):
-            tokens = scheduled.get(req_id)
-            if not tokens:
-                continue
-            tree = self.trees.get(req_id)
-            count = len(tokens)
-            if tree is None or tokens != tree.tokens[:count]:
-                raise RuntimeError(
-                    "Scheduled TreeSpark nodes do not match the proposal"
-                )
-            end = int(batch.query_start_loc_np[i + 1])
-            anchor = end - count - 1
-            offsets[i] = anchor - int(batch.query_start_loc_np[i])
-            positions[anchor + 1 : end] = positions[anchor] + torch.tensor(
-                tree.depths[:count], device=positions.device
-            )
-            visibility = tree.attention_mask(count)
-            masks[i, : count + 1, : count + 1] = torch.tensor(visibility)
-            start = int(batch.cu_num_logits_np[i])
-            depths[start + 1 : start + count + 1] = torch.tensor(
-                tree.depths[:count]
-            )
-            for node in range(1, count + 1):
-                path_rows = [
-                    start + j for j in range(1, node + 1) if visibility[node][j]
-                ]
-                paths[start + node, : len(path_rows)] = torch.tensor(path_rows)
-            trees[i] = tree
-        if not trees:
-            return None
-        return TreeSparkBatch(
-            trees,
-            torch.tensor(offsets, device=positions.device),
-            masks.to(positions.device),
-            positions,
-            depths.to(positions.device),
-            paths.to(positions.device),
+        return TreeSparkBatch.prepare(
+            batch,
+            self.trees,
+            scheduled,
+            self.num_speculative_steps,
+            async_scheduling=self.vllm_config.scheduler_config.async_scheduling,
         )

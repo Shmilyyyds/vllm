@@ -41,22 +41,123 @@ batch size upward. Tune the ladder and the optional `calibration_a` and
 
 ## Current support
 
-The tree path uses Model Runner V2, synchronous continuous batching and
-eager target execution on one CUDA device. The target must be Qwen3 with
+The tree path uses Model Runner V2 and continuous batching on one CUDA device.
+The example above selects synchronous scheduling. The target must be Qwen3 with
 FlexAttention. The draft uses the native DSpark checkpoint loader. Greedy
-requests walk the target's preferred path. Stochastic requests use ordered
-without-replacement sibling proposals and recursive rejection. Sampling
+requests walk the target's preferred path. Stochastic verification uses recursive
+rejection; probabilistic drafting uses ordered without-replacement sibling
+proposals, while greedy drafting uses deterministic proposals. Sampling
 parameters and logprobs use the target sampler's logits processing.
 Structured output and thinking token budgets currently use ordinary
 target decoding for those requests.
 
-CUDA Graph replay for trees, async scheduling, parallel execution, KV
-transfer, LoRA, watermarking, draft top-k projection, and native chain
+The current source changes implement model compilation, target piecewise graphs,
+and full target/draft graph execution, including direct and generic FlexAttention
+block-mask builders. These paths are **implemented, awaiting server validation**;
+the earlier eager benchmark is not evidence for their correctness or performance.
+Tree inputs, draft outputs and both partial/full generic block lists use
+persistent storage that is refreshed before replay. Host tree construction,
+verification and accepted-path cache commit remain outside the graphs. Generic
+mask construction also remains outside the graphs and adds persistent-buffer
+memory; measure its startup and steady-state costs separately.
+
+Tree proposals now honor `draft_sample_method` (`greedy` or `probabilistic`) and
+`dspark_draft_topk`. This implementation is also awaiting server validation.
+The top-k option restricts the Markov projection to candidates selected from
+the base logits; expansion and verification retain the resulting proposal
+distribution. It is distinct from the target request's `SamplingParams.top_k`.
+
+Async scheduling is also **implemented, awaiting server validation**. The worker
+keeps each request's tree while the scheduler reserves a node budget. Unused
+slots are rejected without counting them as proposed nodes. Empty trees still
+produce an ordinary target token. Structured-output and thinking-budget requests
+continue to use ordinary target decoding, including in mixed batches; this is
+not tree support for those constraints. Host tree construction and verification
+still synchronize, so enabling async scheduling is not a speedup claim.
+
+Parallel execution, KV
+transfer, LoRA, watermarking, and native chain
 adaptive verification in combination with TreeSpark are outside the current
 support matrix. Removing the `treespark` object selects native DSpark.
 The current tree proposer and verification walk synchronize with the host.
 Measure end-to-end latency and throughput before using the tree path for
 performance-sensitive workloads.
+
+The [DSpark parity ledger](treespark_parity.md) tracks the complete integration
+objective and the capabilities still requiring implementation or verification.
+
+## Compile and graph execution validation
+
+The standalone validator and benchmark accept `--execution`:
+
+| Value | Model compilation | Target graph | Draft graph |
+| --- | --- | --- | --- |
+| `eager` (default) | Off | Off | Off |
+| `compile` | `VLLM_COMPILE` | Off | Off |
+| `piecewise` | `VLLM_COMPILE` | Piecewise | Off |
+| `full` | `VLLM_COMPILE` | Full decode, piecewise prefill | Full when the draft backend supports it |
+
+All four settings keep target FlexAttention and default to synchronous
+scheduling. Add `--async-scheduling` to opt into the async validation path;
+use it for both the eager reference and optimized run. Native benchmark modes
+retain their existing execution settings. Use a new result
+directory per execution mode. The validator's `--reference-dir` can point to
+the eager validator output to compare the same algorithm across execution
+modes, in addition to the target-only comparisons. `--respect-eos` and
+`--max-tokens 1` exercise stopping and short output limits; short runs do not
+establish tree or graph coverage. `--max-nodes`, `--max-children` and `--theta`
+select the tree policy without changing its execution mode.
+
+Use `--generic-attention` to validate the generic FlexAttention path with
+16-token cache pages and 32-token attention KV blocks. Apply it to both the
+eager reference and optimized run; an eager direct-mask result is not a matched
+generic-mask control. Confirm that the worker selected FlexAttention for both
+target and draft before counting both paths as covered. In the recorded
+`attention_builders`, both target (`draft=false`) and draft (`draft=true`)
+entries must show `direct_build=false`, `cache_block_size=16` and
+`kv_block_size=32`; the backend name alone does not distinguish direct and
+generic construction. The equivalent explicit `LLM` settings include:
+
+```python
+from vllm import LLM
+
+llm = LLM(
+    model="/path/to/Qwen3-4B",
+    dtype="bfloat16",
+    enforce_eager=False,
+    async_scheduling=False,
+    block_size=16,
+    attention_config={
+        "backend": "FLEX_ATTENTION",
+        "flex_attn_kv_block_size": 32,
+    },
+    compilation_config={
+        "mode": "VLLM_COMPILE",
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+    },
+    max_model_len=512,
+    max_num_seqs=2,
+    max_num_batched_tokens=128,
+    speculative_config={
+        "method": "dspark",
+        "model": "/path/to/dspark_qwen3_4b_block7",
+        "num_speculative_tokens": 7,
+        "attention_backend": "FLEX_ATTENTION",
+        "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+    },
+)
+```
+
+These settings select the path; successful loading alone is not the correctness
+or replay check. Keep the matching eager reference, output/logprob comparisons,
+speculation metrics and a real-request replay trace.
+
+Inspect worker-resolved state as well as the requested settings. The benchmark
+records worker configuration and compilation counters after loading and after
+each pass, outside the timed section. Captured graphs alone do not prove replay
+on actual requests: use a separate short profiling run to verify replay, and
+measure performance again without profiling. The
+[Chinese profiling guide](treespark_profiling.zh-CN.md) includes server commands.
 
 ## Correctness checks
 
@@ -64,14 +165,23 @@ With a CUDA build of this checkout and its test dependencies, run:
 
 ```bash
 .venv/bin/python -m pytest -q tests/v1/spec_decode/test_treespark.py
+.venv/bin/python -m pytest -q tests/v1/core/test_async_scheduler.py
+.venv/bin/python -m pytest -q \
+  tests/kernels/test_flex_attention.py::test_flex_full_graph_replay_refreshes_context_and_tree_mask \
+  tests/kernels/test_flex_attention.py::test_flex_generic_full_graph_refreshes_partial_and_full_block_lists \
+  tests/kernels/test_flex_attention.py::test_flex_attention_request_count_changes_reuse_compiled_graph
 VLLM_USE_V2_MODEL_RUNNER=1 .venv/bin/python -m pytest -q \
   tests/v1/e2e/spec_decode/acceptance_rates/dspark/test_dspark.py \
   -k treespark
 ```
 
-The end-to-end test loads the Qwen3 target and DSpark draft weights. It
-checks target-only greedy output and logprobs and verifies that the engine
-scheduled more nodes per round than the draft depth.
+The FlexAttention selection contains six direct/generic tree, causal and
+noncausal replay cases, one full/partial-block transition case, and two
+request-count-change cases. Skipped GPU cases do not establish coverage.
+The end-to-end tests load the Qwen3 target and DSpark draft weights. They check
+target-only output and logprobs, actual tree activity, async unused/empty node
+reservations, and mixed grammar requests. Empty-tree and top-k-1 cases have
+different node-count expectations from the default wide-tree case.
 
 For local checkpoints, a standalone comparison uses the installed runtime
 without the pytest dependencies:
@@ -129,8 +239,8 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
 
 The command runs seven modes sequentially, with one model instance at a
 time. Each loads once, runs one untimed corpus pass, then measures three
-passes. `ar` and `dspark` use the same FlexAttention, eager, synchronous
-configuration required by the current tree implementation. `chain7` uses
+passes. By default, `ar` and `dspark` use the same FlexAttention, eager,
+synchronous configuration as the tree comparison. `chain7` uses
 TreeSpark with seven nodes and one child; `adapt0.02` and `adapt0.05` use
 64 nodes, eight children, and the original calibration constants. This
 distinguishes the original single-branch control from native DSpark.
@@ -167,9 +277,12 @@ For a separate queued-throughput run, set `--batch-size 16` and choose a
 new output directory. All 102 requests are submitted together with at most
 16 active; historical single-request ratios are then omitted. These rates
 must not be presented as the single-request migration comparison. The
-current tree path's host synchronization and eager execution remain part
-of the measured cost; this benchmark does not imply support for tree
-CUDA graphs or asynchronous scheduling.
+current tree path's host synchronization remains part of the measured cost.
+The default benchmark uses eager execution. A compilation/graph experiment
+must explicitly select its execution and pass correctness and runtime
+verification. Async experiments additionally select `--async-scheduling` and
+require their own matched eager baseline, lifecycle checks and performance
+measurements.
 
 For short, annotated CPU/GPU traces of matched DSpark, the tree chain and
 adaptive trees, see the [TreeSpark profiling guide (Chinese)](treespark_profiling.zh-CN.md).

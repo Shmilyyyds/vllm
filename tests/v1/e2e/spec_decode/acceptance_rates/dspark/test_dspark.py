@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import re
 from dataclasses import dataclass
 
 import pytest
@@ -10,6 +11,7 @@ from tests.models.utils import check_logprobs_close
 from vllm import SamplingParams
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
+from vllm.sampling_params import StructuredOutputsParams
 
 from ...utils import (
     compute_acceptance_len,
@@ -41,40 +43,107 @@ class DSparkCorrectnessConfig:
     language_model_only: bool = False
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA FlexAttention")
-def test_treespark_matches_target_for_point_mass_sampling(vllm_runner):
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires CUDA FlexAttention"
+)
+@pytest.mark.parametrize(
+    (
+        "execution",
+        "draft_sample_method",
+        "draft_topk",
+        "async_scheduling",
+        "generic",
+        "tree_theta",
+    ),
+    [
+        ("eager", "greedy", None, False, False, 0.0),
+        ("compile", "greedy", None, False, False, 0.0),
+        ("piecewise", "greedy", None, False, False, 0.0),
+        ("full", "greedy", None, False, False, 0.0),
+        ("eager", "probabilistic", 32, False, False, 0.0),
+        ("full", "greedy", 32, False, False, 0.0),
+        ("full", "probabilistic", None, False, False, 0.0),
+        ("full", "probabilistic", 32, False, False, 0.0),
+        ("full", "greedy", None, False, True, 0.0),
+        ("eager", "greedy", None, True, False, 0.0),
+        ("full", "probabilistic", 32, True, False, 0.0),
+        ("full", "greedy", None, True, True, 0.0),
+        ("full", "probabilistic", 1, True, False, 0.0),
+        ("eager", "greedy", None, True, False, 1.0),
+        ("full", "greedy", None, True, False, 1.0),
+    ],
+)
+def test_treespark_matches_target_for_point_mass_sampling(
+    vllm_runner,
+    execution,
+    draft_sample_method,
+    draft_topk,
+    async_scheduling,
+    generic,
+    tree_theta,
+):
+    """Tree inputs and draft outputs must refresh across compiled/graph calls."""
     prompts = [
         "The first five positive even numbers are",
         "The capital city of France is",
     ]
     options = dict(
         enforce_eager=True,
-        async_scheduling=False,
+        async_scheduling=async_scheduling,
         attention_config={"backend": "FLEX_ATTENTION"},
         max_model_len=512,
         max_num_seqs=2,
         max_num_batched_tokens=128,
         disable_log_stats=False,
     )
+    if generic:
+        options["block_size"] = 16
+        options["attention_config"]["flex_attn_kv_block_size"] = 32
     with vllm_runner("Qwen/Qwen3-4B", **options) as baseline:
         expected = baseline.generate_greedy_logprobs(prompts, 24, 5)
+        expected_next_request = baseline.generate_greedy_logprobs(prompts[1:], 17, 5)
+        expected_last_token = baseline.generate_greedy_logprobs(prompts[:1], 1, 5)
+    if execution != "eager":
+        options["enforce_eager"] = False
+        options["compilation_config"] = CompilationConfig(
+            mode="VLLM_COMPILE",
+            cudagraph_mode={
+                "compile": "NONE",
+                "piecewise": "PIECEWISE",
+                "full": "FULL_AND_PIECEWISE",
+            }[execution],
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64],
+        )
     with vllm_runner(
         "Qwen/Qwen3-4B",
         speculative_config={
             "method": "dspark",
             "model": "deepseek-ai/dspark_qwen3_4b_block7",
             "num_speculative_tokens": 7,
-            "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+            "draft_sample_method": draft_sample_method,
+            "dspark_draft_topk": draft_topk,
+            "treespark": {"max_nodes": 16, "max_children": 3, "theta": tree_theta},
+            **({"attention_backend": "FLEX_ATTENTION"} if generic else {}),
         },
         **options,
     ) as model:
+        assert (
+            model.get_llm().llm_engine.vllm_config.scheduler_config.async_scheduling
+            is async_scheduling
+        )
         actual = model.generate_greedy_logprobs(prompts, 24, 5)
         metrics = model.get_llm().get_metrics()
         rounds = get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_drafts")
         nodes = get_spec_decode_metric_value(
             metrics, "vllm:spec_decode_num_draft_tokens"
         )
-        assert rounds > 0 and nodes > 7 * rounds
+        assert rounds > 0
+        if tree_theta == 1:
+            assert nodes == 0
+        elif draft_topk == 1:
+            assert 0 < nodes <= 7 * rounds
+        else:
+            assert nodes > 7 * rounds
         # At nonzero temperature, top-k=1 still makes the target a point
         # mass. The stochastic tree verifier must preserve that distribution.
         stochastic = model.generate_w_logprobs(
@@ -83,6 +152,10 @@ def test_treespark_matches_target_for_point_mass_sampling(vllm_runner):
                 temperature=0.8, top_k=1, max_tokens=24, logprobs=5, seed=17
             ),
         )
+        # Reuse request slots with a smaller batch after both sampling paths.
+        # A captured tensor must not retain a previous request's tree or logits.
+        actual_next_request = model.generate_greedy_logprobs(prompts[1:], 17, 5)
+        actual_last_token = model.generate_greedy_logprobs(prompts[:1], 1, 5)
 
     check_logprobs_close(
         outputs_0_lst=expected,
@@ -97,6 +170,94 @@ def test_treespark_matches_target_for_point_mass_sampling(vllm_runner):
         name_0="target-only",
         name_1="TreeSpark stochastic",
     )
+    check_logprobs_close(
+        outputs_0_lst=expected_next_request,
+        outputs_1_lst=actual_next_request,
+        name_0="target-only next request",
+        name_1=f"TreeSpark {execution} next request",
+        always_check_logprobs=True,
+    )
+    check_logprobs_close(
+        outputs_0_lst=expected_last_token,
+        outputs_1_lst=actual_last_token,
+        name_0="target-only output cap",
+        name_1=f"TreeSpark {execution} output cap",
+        always_check_logprobs=True,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires CUDA FlexAttention"
+)
+@pytest.mark.parametrize("execution", ["eager", "full"])
+def test_treespark_async_mixed_grammar_and_output_caps(vllm_runner, execution):
+    """Grammar rows stay target-only while neighboring requests verify trees."""
+    options = dict(
+        async_scheduling=True,
+        enforce_eager=execution == "eager",
+        attention_config={"backend": "FLEX_ATTENTION"},
+        max_model_len=512,
+        max_num_seqs=3,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+    )
+    if execution == "full":
+        options["compilation_config"] = CompilationConfig(
+            mode="VLLM_COMPILE",
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64],
+        )
+    pattern = r'\{"city": "(Paris|Berlin|Madrid)"\}'
+    constrained = SamplingParams(
+        temperature=0,
+        max_tokens=32,
+        structured_outputs=StructuredOutputsParams(regex=pattern),
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-4B",
+        speculative_config={
+            "method": "dspark",
+            "model": "deepseek-ai/dspark_qwen3_4b_block7",
+            "num_speculative_tokens": 7,
+            "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+        },
+        **options,
+    ) as runner:
+        llm = runner.get_llm()
+        assert llm.llm_engine.vllm_config.scheduler_config.async_scheduling
+        grammar_prompt = "Return a JSON object naming a European capital."
+        grammar_only = llm.generate(grammar_prompt, constrained, use_tqdm=False)
+        assert re.fullmatch(pattern, grammar_only[0].outputs[0].text)
+        assert (
+            get_spec_decode_metric_value(
+                llm.get_metrics(), "vllm:spec_decode_num_draft_tokens"
+            )
+            == 0
+        )
+        outputs = llm.generate(
+            [grammar_prompt, "The first five positive even numbers are", "Hello"],
+            [
+                constrained,
+                SamplingParams(temperature=0, max_tokens=24, ignore_eos=True),
+                SamplingParams(temperature=0, max_tokens=1, ignore_eos=True),
+            ],
+            use_tqdm=False,
+        )
+        assert len(outputs) == 3
+        assert re.fullmatch(pattern, outputs[0].outputs[0].text)
+        assert len(outputs[1].outputs[0].token_ids) == 24
+        assert len(outputs[2].outputs[0].token_ids) == 1
+        metrics = llm.get_metrics()
+        rounds = get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_drafts")
+        nodes = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_draft_tokens"
+        )
+        accepted = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_accepted_tokens"
+        )
+        assert rounds > 0 and nodes > 7 * rounds
+        assert 0 < accepted <= nodes
 
 
 # References from 12 full GSM8K runs at temperature 1.0: accuracy 0.782-0.814,

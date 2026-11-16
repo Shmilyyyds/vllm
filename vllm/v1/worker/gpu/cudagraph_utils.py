@@ -630,6 +630,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        prepare_capture_inputs: Callable[[int], dict[str, torch.Tensor]] | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -697,6 +698,8 @@ class ModelCudaGraphManager(CudaGraphManager):
                 "intermediate_tensors": None,
                 **model_state.prepare_dummy_inputs(num_reqs, num_tokens),
             }
+            if prepare_capture_inputs is not None:
+                model_inputs.update(prepare_capture_inputs(num_tokens))
             if not self.is_first_pp_rank:
                 # Update for non-first PP ranks.
                 if not requires_raw_input_tokens(model):
@@ -1090,6 +1093,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         del runner.kv_cache_config
     # Dropping the manager releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
+    runner.tree_attention_buffers = None
     # Release encoder graphs captured during profiling; the real
     # capture_model() re-captures them.
     if runner.model_state.supports_mm_inputs:

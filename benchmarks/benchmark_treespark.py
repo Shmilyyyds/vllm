@@ -24,6 +24,7 @@ DEFAULT_MODES = (
     "native_ar", "native_dspark",
 )
 MODES = (*DEFAULT_MODES, "native_dspark_eager")
+EXECUTIONS = ("eager", "compile", "piecewise", "full")
 METRICS = {
     "draft_rounds": "vllm:spec_decode_num_drafts",
     "verified_nodes": "vllm:spec_decode_num_draft_tokens",
@@ -162,6 +163,74 @@ def frontend_config(llm) -> dict:
     }
 
 
+def worker_execution_state(worker) -> dict:
+    from dataclasses import asdict
+
+    from vllm.compilation.counter import compilation_counter
+    from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
+
+    runner = worker.model_runner
+    speculator = runner.speculator
+    draft_layers = getattr(speculator, "draft_attn_layer_names", set())
+
+    def graph_state(manager):
+        if manager is None:
+            return None
+        return {
+            "mode": manager.cudagraph_mode.name,
+            "captured_token_counts": manager.captured_token_counts(),
+        }
+
+    def backends(draft: bool) -> list[str]:
+        return sorted(
+            {
+                group.backend.get_name()
+                for groups in runner.attn_groups
+                for group in groups
+                if any((name in draft_layers) == draft for name in group.layer_names)
+            }
+        )
+
+    return {
+        "compilation_mode": runner.compilation_config.mode.name,
+        "async_scheduling": worker.vllm_config.scheduler_config.async_scheduling,
+        "target_compiled_submodule": has_compiled_submodule(runner.model),
+        "draft_compiled_submodule": (
+            has_compiled_submodule(speculator.model) if speculator is not None else None
+        ),
+        "target_attention_backends": backends(False),
+        "draft_attention_backends": backends(True),
+        "attention_builders": [
+            {
+                "backend": group.backend.get_name(),
+                "draft": all(name in draft_layers for name in group.layer_names),
+                "direct_build": getattr(builder, "direct_build", None),
+                "cache_block_size": getattr(builder, "block_size", None),
+                "q_block_size": getattr(builder, "q_block_size", None),
+                "kv_block_size": getattr(builder, "kv_block_size", None),
+            }
+            for groups in runner.attn_groups
+            for group in groups
+            for builder in group.metadata_builders
+        ],
+        "draft_sample_method": (
+            speculator.speculative_config.draft_sample_method
+            if speculator is not None else None
+        ),
+        "draft_topk": getattr(speculator, "_draft_topk", None),
+        "target_graph": graph_state(runner.cudagraph_manager),
+        "draft_graph": graph_state(
+            getattr(speculator, "query_cudagraph_manager", None)
+        ),
+        "compilation_counters": asdict(compilation_counter),
+        "note": (
+            "Worker-resolved configuration and capture state. Captured graphs "
+            "and compiled modules alone do not prove replay on measured inputs. "
+            "Use a separate diagnostic trace to confirm replay."
+        ),
+    }
+
+
 def engine_options(args, max_model_len: int) -> dict:
     options = dict(
         model=str(args.target),
@@ -178,10 +247,22 @@ def engine_options(args, max_model_len: int) -> dict:
     )
     if not args.worker.startswith("native_"):
         options.update(
-            enforce_eager=True,
-            async_scheduling=False,
+            enforce_eager=args.execution == "eager",
+            async_scheduling=args.async_scheduling,
             attention_config={"backend": "FLEX_ATTENTION"},
         )
+        if args.generic_attention:
+            options["block_size"] = 16
+            options["attention_config"]["flex_attn_kv_block_size"] = 32
+        if args.execution != "eager":
+            options["compilation_config"] = {
+                "mode": "VLLM_COMPILE",
+                "cudagraph_mode": {
+                    "compile": "NONE",
+                    "piecewise": "PIECEWISE",
+                    "full": "FULL_AND_PIECEWISE",
+                }[args.execution],
+            }
     if args.worker == "native_dspark_eager":
         options["enforce_eager"] = True
     if args.worker not in ("ar", "native_ar"):
@@ -190,6 +271,12 @@ def engine_options(args, max_model_len: int) -> dict:
             "model": str(args.draft),
             "num_speculative_tokens": 7,
         }
+        if args.generic_attention and not args.worker.startswith("native_"):
+            spec["attention_backend"] = "FLEX_ATTENTION"
+        if args.draft_sample_method is not None:
+            spec["draft_sample_method"] = args.draft_sample_method
+        if args.draft_topk is not None:
+            spec["dspark_draft_topk"] = args.draft_topk
         if args.worker == "chain7":
             spec["treespark"] = {
                 "max_nodes": 7, "max_children": 1, "theta": 0.0,
@@ -315,8 +402,16 @@ def run_worker(args) -> None:
     )
     report = {
         "mode": args.worker,
+        "execution": (
+            "native_eager"
+            if args.worker == "native_dspark_eager"
+            else "native"
+            if args.worker.startswith("native_")
+            else args.execution
+        ),
         "engine_options": options,
         "frontend_config": frontend_config(llm),
+        "worker_state_after_load": llm.collective_rpc(worker_execution_state),
         "profiling": {
             "profiler": args.profile,
             "stage_annotations_enabled": bool(args.profile),
@@ -368,6 +463,7 @@ def run_worker(args) -> None:
             "total_tokens": total,
             "requests": len(outputs),
             "tok_per_s": total / wall,
+            "worker_execution_state": llm.collective_rpc(worker_execution_state),
             "request_wall_s": request_wall,
             "metrics": {key: after[key] - before[key] for key in METRICS},
         }
@@ -426,7 +522,8 @@ def summarize(args, manifest: dict, failed: list) -> None:
         f"Requests: {len(manifest['prompts'])}; max new tokens: {args.max_new_tokens}; "
         f"batch size: {args.batch_size}; measured repeats: {args.repeats}.", "",
         "Rates are median output tokens/s; actual output counts are saved per pass.",
-        "ar/dspark/chain7/adapt*: FlexAttention, eager, synchronous. "
+        f"ar/dspark/chain7/adapt*: FlexAttention, {args.execution} execution, "
+        f"{'asynchronous' if args.async_scheduling else 'synchronous'}. "
         "native_ar/native_dspark: vLLM default attention, compilation and "
         "scheduling settings. native_dspark_eager: the same default options "
         "with only enforce_eager=True added.", "",
@@ -502,7 +599,36 @@ def main() -> int:
         "--modes", nargs="+", choices=MODES, default=list(DEFAULT_MODES),
         help="Modes to measure; native_dspark_eager is an opt-in eager ablation",
     )
+    parser.add_argument(
+        "--execution",
+        choices=EXECUTIONS,
+        default="eager",
+        help=(
+            "Execution for ar/dspark/chain7/adapt modes: eager, model compilation "
+            "only, piecewise CUDA graphs, or full decode plus piecewise prefill "
+            "graphs. Native baselines retain their original settings. Use a "
+            "separate output directory for each execution."
+        ),
+    )
     parser.add_argument("--skip", type=int, default=8)
+    parser.add_argument(
+        "--async-scheduling", action="store_true",
+        help="Use async scheduling for matched modes; native defaults are unchanged",
+    )
+    parser.add_argument(
+        "--generic-attention", action="store_true",
+        help="Use 16-token KV pages and 32-token Flex blocks for matched modes",
+    )
+    parser.add_argument(
+        "--draft-sample-method",
+        choices=("greedy", "probabilistic"),
+        help="Draft policy for all DSpark/TreeSpark modes; omit to use vLLM's default",
+    )
+    parser.add_argument(
+        "--draft-topk",
+        type=int,
+        help="Project the Markov head onto the top-k base-logit candidates",
+    )
     parser.add_argument("--per-dataset", type=int, default=17)
     parser.add_argument("--max-new-tokens", type=int, default=150)
     parser.add_argument("--batch-size", type=int, default=1)
@@ -526,6 +652,8 @@ def main() -> int:
     )
     parser.add_argument("--worker", choices=MODES, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.draft_topk is not None and args.draft_topk < 1:
+        parser.error("--draft-topk must be positive")
     if args.skip < 0 or args.warmup < 0 or min(
         args.per_dataset, args.max_new_tokens, args.batch_size, args.repeats
     ) < 1:

@@ -6,10 +6,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from vllm.pooling_params import PoolingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.scheduler import can_schedule_treespark
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
 
@@ -107,6 +110,135 @@ def test_no_spec_decode_padding_up_to_max_model_len():
 
     scheduler.update_from_output(sched_output, _make_model_runner_output(sched_output))
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+@pytest.mark.parametrize("token_budget", [3, 8])
+@pytest.mark.parametrize("accepted_nodes", [0, 2])
+@pytest.mark.parametrize("report_actual_nodes", [False, True])
+def test_async_reserved_draft_slots_roll_back_unused_nodes(
+    token_budget, accepted_nodes, report_actual_nodes
+):
+    """The shared async contract rolls back all unused slots, including tree pads."""
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=8,
+        max_num_scheduled_tokens=token_budget,
+        max_model_len=64,
+        num_speculative_tokens=4,
+        speculative_method="ngram_gpu",
+        per_request_spec_decode_metrics="summary",
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=2, max_tokens=32, ignore_eos=True
+    )
+    scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    first_decode = scheduler.schedule()
+    reserved_nodes = min(4, token_budget - 1)
+    assert first_decode.scheduled_spec_decode_tokens == {
+        request.request_id: [-1] * reserved_nodes
+    }
+    scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
+    second_decode = scheduler.schedule()
+
+    first_output = _make_model_runner_output(first_decode)
+    first_output.sampled_token_ids = [list(range(accepted_nodes + 1))]
+    if report_actual_nodes:
+        first_output.num_valid_spec_tokens = {request.request_id: accepted_nodes}
+    first_results = scheduler.update_from_output(first_decode, first_output)
+    assert first_results[0].scheduler_stats is not None
+    stats = first_results[0].scheduler_stats.spec_decoding_stats
+    assert stats is not None
+    assert stats.num_drafts == 1
+    assert stats.num_accepted_tokens == accepted_nodes
+    assert stats.num_draft_tokens == (
+        accepted_nodes if report_actual_nodes else reserved_nodes
+    )
+    assert request.num_output_placeholders == reserved_nodes + 1
+    assert request.num_in_flight_tokens == reserved_nodes + 1
+
+    # A proposal with no usable nodes still produces one ordinary target token.
+    second_output = _make_model_runner_output(second_decode)
+    if report_actual_nodes:
+        second_output.num_valid_spec_tokens = {request.request_id: 0}
+    scheduler.update_from_output(second_decode, second_output)
+    assert request.num_computed_tokens == request.num_tokens - 1
+    assert request.num_output_tokens == accepted_nodes + 3
+    assert request.num_output_placeholders == 0
+    assert request.num_in_flight_tokens == 0
+    assert request.spec_decode_metrics is not None
+    metrics = request.spec_decode_metrics.to_dict()
+    assert metrics["num_draft_tokens"] == (
+        accepted_nodes if report_actual_nodes else 2 * reserved_nodes
+    )
+    next_decode = scheduler.schedule()
+    assert next_decode.num_scheduled_tokens == {request.request_id: reserved_nodes + 1}
+
+
+def test_async_actual_node_metrics_preserve_other_requests_when_tree_is_empty():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        num_speculative_tokens=4,
+        speculative_method="ngram_gpu",
+    )
+    requests = create_requests(num_requests=2, max_tokens=32, ignore_eos=True)
+    for request in requests:
+        scheduler.add_request(request)
+    prefill = scheduler.schedule()
+    decode = scheduler.schedule()
+    scheduler.update_from_output(prefill, _make_model_runner_output(prefill))
+    output = _make_model_runner_output(decode)
+    output.sampled_token_ids = [[0, 1, 2], [0]]
+    output.num_valid_spec_tokens = {
+        requests[0].request_id: 2,
+        requests[1].request_id: 0,
+    }
+    results = scheduler.update_from_output(decode, output)
+    assert results[0].scheduler_stats is not None
+    stats = results[0].scheduler_stats.spec_decoding_stats
+    assert stats is not None
+    assert stats.num_drafts == 2
+    assert stats.num_draft_tokens == 2
+    assert stats.num_accepted_tokens == 2
+    for request in requests:
+        assert request.num_output_placeholders == 0
+        assert request.num_computed_tokens == request.num_tokens - 1
+
+
+@pytest.mark.parametrize(
+    ("processor", "can_schedule"),
+    [
+        ("ordinary", True),
+        ("thinking_zero", False),
+        ("thinking", False),
+        ("structured", False),
+        ("pooling", False),
+    ],
+)
+def test_treespark_draft_eligibility_preserves_path_dependent_processors(
+    processor, can_schedule
+):
+    params = SamplingParams()
+    pooling = None
+    if processor == "thinking_zero":
+        params = SamplingParams(thinking_token_budget=0)
+    elif processor == "thinking":
+        params = SamplingParams(thinking_token_budget=8)
+    elif processor == "structured":
+        params = SamplingParams(
+            structured_outputs=StructuredOutputsParams(choice=["yes", "no"])
+        )
+    elif processor == "pooling":
+        params = None
+        pooling = PoolingParams()
+    request = Request(
+        request_id="request",
+        prompt_token_ids=[1, 2],
+        sampling_params=params,
+        pooling_params=pooling,
+    )
+    assert can_schedule_treespark(request) is can_schedule
 
 
 def test_abort():

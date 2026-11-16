@@ -4,19 +4,19 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.config import VllmConfig
-from vllm.config.speculative import XPRESS_ARCHITECTURES
-
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.worker.gpu.states import RequestState
 
 
 def init_speculator(
-    vllm_config: VllmConfig,
+    vllm_config: "VllmConfig",
     device: torch.device,
     req_states: "RequestState",
 ):
     """Build the speculator for this config."""
+    from vllm.config.speculative import XPRESS_ARCHITECTURES
+
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     if speculative_config.method == "extract_hidden_states":

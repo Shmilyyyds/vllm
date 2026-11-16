@@ -358,6 +358,57 @@ def copy_to_persistent(dst, src):
     return sliced
 
 
+class _PersistentBlockMaskBuffers:
+    """Forward block lists whose addresses and row strides survive graph replay."""
+
+    def __init__(
+        self, max_query_blocks: int, num_kv_blocks: int, device: torch.device
+    ) -> None:
+        counts_shape = (1, 1, max_query_blocks)
+        # Flex prefetches the entry after the last live block.
+        indices_shape = (*counts_shape, num_kv_blocks + 1)
+        self.kv_num_blocks = torch.empty(counts_shape, dtype=torch.int32, device=device)
+        self.kv_indices = torch.empty(indices_shape, dtype=torch.int32, device=device)
+        self.full_kv_num_blocks = torch.empty_like(self.kv_num_blocks)
+        self.full_kv_indices = torch.empty_like(self.kv_indices)
+
+    def stage(self, block_mask: BlockMask) -> BlockMask:
+        num_query_blocks = block_mask.kv_num_blocks.shape[-1]
+        if (
+            num_query_blocks > self.kv_num_blocks.shape[-1]
+            or block_mask.kv_indices.shape[-1] >= self.kv_indices.shape[-1]
+        ):
+            raise ValueError(
+                "FlexAttention block mask exceeds its graph buffer capacity"
+            )
+        kv_indices = self.kv_indices[:, :, :num_query_blocks]
+        kv_indices.fill_(-1)
+        copy_to_persistent(kv_indices, block_mask.kv_indices)
+        kv_num_blocks = copy_to_persistent(self.kv_num_blocks, block_mask.kv_num_blocks)
+        full_kv_indices = self.full_kv_indices[:, :, :num_query_blocks]
+        full_kv_indices.fill_(-1)
+        full_kv_num_blocks = self.full_kv_num_blocks[:, :, :num_query_blocks]
+        full_kv_num_blocks.zero_()
+        if block_mask.full_kv_num_blocks is not None:
+            assert block_mask.full_kv_indices is not None
+            copy_to_persistent(full_kv_indices, block_mask.full_kv_indices)
+            full_kv_num_blocks.copy_(block_mask.full_kv_num_blocks)
+
+        kwargs = {}
+        if is_torch_equal_or_newer("2.9.0.dev0"):
+            kwargs["compute_q_blocks"] = False
+        return BlockMask.from_kv_blocks(
+            kv_num_blocks=kv_num_blocks,
+            kv_indices=kv_indices,
+            full_kv_num_blocks=full_kv_num_blocks,
+            full_kv_indices=full_kv_indices,
+            BLOCK_SIZE=block_mask.BLOCK_SIZE,
+            mask_mod=block_mask.mask_mod,
+            seq_lengths=block_mask.seq_lengths,
+            **kwargs,
+        )
+
+
 @dataclass
 class FlexAttentionMetadata:
     causal: bool
@@ -408,6 +459,8 @@ class FlexAttentionMetadata:
     rswa_window: int | None = None
     tree_visibility: torch.Tensor | None = None
     tree_anchor_offsets: torch.Tensor | None = None
+    persistent_block_mask: bool = False
+    generic_block_mask_buffers: _PersistentBlockMaskBuffers | None = None
 
     @cached_property
     def logical_block_ids(self):
@@ -445,6 +498,11 @@ class FlexAttentionMetadata:
         within_upper_bound = logical_kv_idx < self.seq_lens[q_req]
         within_lower_bound = logical_kv_idx >= 0
         is_valid = live_block & within_upper_bound & within_lower_bound
+        if self.persistent_block_mask:
+            # FULL graphs also execute padded query rows. Their doc id is a
+            # valid placeholder, but they must not read that request's cache.
+            is_valid = is_valid & (q_idx >= self.query_start_loc[q_req])
+            is_valid = is_valid & (q_idx < self.query_start_loc[q_req + 1])
 
         # Convert physical query indices to logical indices
         local_q_idx = q_idx - self.query_start_loc[q_req]
@@ -820,9 +878,16 @@ class FlexAttentionMetadata:
         kv_indices = unique_static_unsorted(
             (used_pages_padded.long()), M=self.num_blocks
         ).to(torch.int32)
-        kv_indices = copy_to_persistent(self.persistent_kv_indices, kv_indices)
-
         kv_num_blocks = (kv_indices >= 0).sum(dim=-1).to(torch.int32)
+        if self.persistent_block_mask:
+            # The graph may be captured at a shorter context than later
+            # replays. Keep the full column capacity and a valid sentinel.
+            persistent = self.persistent_kv_indices[: kv_indices.shape[0]]
+            persistent.fill_(-1)
+            copy_to_persistent(persistent, kv_indices)
+            kv_indices = persistent
+        else:
+            kv_indices = copy_to_persistent(self.persistent_kv_indices, kv_indices)
         kv_num_blocks = copy_to_persistent(self.persistent_kv_num_blocks, kv_num_blocks)
 
         block_mask_kwargs = {
@@ -846,7 +911,7 @@ class FlexAttentionMetadata:
         kv_len = (
             self.total_cache_tokens if self.uses_paged_kv else self.num_actual_tokens
         )
-        return create_block_mask_compiled(
+        block_mask = create_block_mask_compiled(
             mask_mod,
             None,
             None,
@@ -855,13 +920,24 @@ class FlexAttentionMetadata:
             device=self.block_table.device,
             BLOCK_SIZE=(self.q_block_size, self.kv_block_size),
         )
+        if self.generic_block_mask_buffers is not None:
+            block_mask = self.generic_block_mask_buffers.stage(block_mask)
+        return block_mask
 
     def __post_init__(self):
         # Create a lookup mapping from query indices -> request number
         self.doc_ids = _offsets_to_doc_ids_tensor(
             self.query_start_loc_cpu, self.query_start_loc.device
         )
-        self.doc_ids = copy_to_persistent(self.persistent_doc_ids, self.doc_ids)
+        if self.persistent_block_mask:
+            # query_start_loc excludes graph padding. Refresh padded rows too,
+            # so a smaller batch never inherits request ids from an older one.
+            persistent_doc_ids = self.persistent_doc_ids[: self.num_actual_tokens]
+            persistent_doc_ids.zero_()
+            copy_to_persistent(persistent_doc_ids, self.doc_ids)
+            self.doc_ids = persistent_doc_ids
+        else:
+            self.doc_ids = copy_to_persistent(self.persistent_doc_ids, self.doc_ids)
         self.num_blocks = self.total_cache_tokens // self.block_size
 
         self.mask_mod = self.get_mask_mod()
@@ -955,6 +1031,9 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.persistent_physical_to_logical = None
         self.persistent_kv_indices = None
         self.persistent_rswa_kv_indices = None
+        self.generic_block_mask_buffers: _PersistentBlockMaskBuffers | None = None
+        self.tree_visibility: torch.Tensor | None = None
+        self.tree_anchor_offsets: torch.Tensor | None = None
 
         self.custom_logical_mask_mod: _mask_mod_signature | None = None
         if self._uses_full_cudagraphs():
@@ -1075,7 +1154,10 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         if self.persistent_kv_indices is None:
             self.persistent_kv_indices = torch.empty(
                 self.max_num_query_groups,
-                self.max_num_kv_indices,
+                # FULL graphs retain full-capacity rows across context growth,
+                # including draft attention without a tree visibility mask.
+                # Reserve the kernel's one-past-last-block prefetch sentinel.
+                self.max_num_kv_indices + self._uses_full_cudagraphs(),
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -1114,6 +1196,20 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             rswa_prefix_lens = self.persistent_rswa_prefix_lens
 
         uses_paged_kv = not isinstance(self.kv_cache_spec, EncoderOnlyAttentionSpec)
+        if (
+            self.generic_block_mask_buffers is None
+            and self._uses_full_cudagraphs()
+            and uses_paged_kv
+            and not self.direct_build
+        ):
+            self.generic_block_mask_buffers = _PersistentBlockMaskBuffers(
+                cdiv(
+                    self.vllm_config.scheduler_config.max_num_batched_tokens,
+                    q_block_size,
+                ),
+                cdiv(total_cache_tokens, self.kv_block_size),
+                self.device,
+            )
         logical_mask_mod = (
             bidirectional_mask_mod
             if uses_paged_kv and not common_attn_metadata.causal
@@ -1160,6 +1256,10 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
+            tree_visibility=self.tree_visibility,
+            tree_anchor_offsets=self.tree_anchor_offsets,
+            persistent_block_mask=self._uses_full_cudagraphs(),
+            generic_block_mask_buffers=self.generic_block_mask_buffers,
         )
 
         # Pre-build block_mask so it is ready before CUDA graph capture.

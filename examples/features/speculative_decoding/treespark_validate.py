@@ -17,11 +17,17 @@ from datetime import datetime
 from pathlib import Path
 
 MODES = ("target", "dspark", "treespark")
+EXECUTIONS = {
+    "eager": "NONE",
+    "compile": "NONE",
+    "piecewise": "PIECEWISE",
+    "full": "FULL_AND_PIECEWISE",
+}
 PROMPTS = [
     "The first five positive even numbers are",
     "The capital city of France is",
     "请用中文解释为什么一年有四个季节：",
-    "def fibonacci(n):\n    \"\"\"Return the first n Fibonacci numbers.\"\"\"\n",
+    'def fibonacci(n):\n    """Return the first n Fibonacci numbers."""\n',
 ]
 CASES = {
     "greedy": {"temperature": 0.0},
@@ -53,40 +59,117 @@ def read_metrics(llm) -> dict[str, int]:
     }
 
 
+def worker_execution_state(worker) -> dict:
+    runner = worker.model_runner
+    compilation = runner.vllm_config.compilation_config
+    draft_layers = getattr(runner.speculator, "draft_attn_layer_names", set())
+
+    def graph_state(manager):
+        if manager is None:
+            return None
+        return {
+            "mode": manager.cudagraph_mode.name,
+            "captured_full_graphs": len(manager.graphs),
+        }
+
+    return {
+        "compilation_mode": getattr(compilation.mode, "name", compilation.mode),
+        "target_graphs": graph_state(runner.cudagraph_manager),
+        "draft_graphs": graph_state(
+            getattr(runner.speculator, "query_cudagraph_manager", None)
+        ),
+        "attention_backends": sorted(
+            {
+                group.backend.get_name()
+                for groups in runner.attn_groups
+                for group in groups
+            }
+        ),
+        "draft_sample_method": (
+            runner.speculator.speculative_config.draft_sample_method
+            if runner.speculator is not None
+            else None
+        ),
+        "draft_topk": getattr(runner.speculator, "_draft_topk", None),
+        "attention_builders": [
+            {
+                "backend": group.backend.get_name(),
+                "draft": all(name in draft_layers for name in group.layer_names),
+                "direct_build": getattr(builder, "direct_build", None),
+                "cache_block_size": getattr(builder, "block_size", None),
+                "q_block_size": getattr(builder, "q_block_size", None),
+                "kv_block_size": getattr(builder, "kv_block_size", None),
+            }
+            for groups in runner.attn_groups
+            for group in groups
+            for builder in group.metadata_builders
+        ],
+        "async_scheduling": runner.vllm_config.scheduler_config.async_scheduling,
+        "note": "Worker configuration and capture state do not prove graph replay.",
+    }
+
+
 def run_worker(args: argparse.Namespace) -> None:
     from vllm import LLM, SamplingParams
 
     options = dict(
         model=str(args.target),
         dtype="bfloat16",
-        enforce_eager=True,
-        async_scheduling=False,
+        enforce_eager=args.execution == "eager",
+        async_scheduling=args.async_scheduling,
         attention_config={"backend": "FLEX_ATTENTION"},
         max_model_len=512,
         max_num_seqs=2,
-        max_num_batched_tokens=128,
+        max_num_batched_tokens=max(128, args.max_nodes + 1),
         gpu_memory_utilization=0.85,
         enable_prefix_caching=False,
         disable_log_stats=False,
         logprobs_mode="raw_logprobs",
         seed=17,
     )
+    if args.generic_attention:
+        options["block_size"] = 16
+        options["attention_config"]["flex_attn_kv_block_size"] = 32
+    if args.execution != "eager":
+        options["compilation_config"] = {
+            "mode": "VLLM_COMPILE",
+            "cudagraph_mode": EXECUTIONS[args.execution],
+        }
     if args.worker != "target":
         speculative_config = {
             "method": "dspark",
             "model": str(args.draft),
             "num_speculative_tokens": 7,
         }
+        if args.generic_attention:
+            speculative_config["attention_backend"] = "FLEX_ATTENTION"
+        if args.draft_sample_method is not None:
+            speculative_config["draft_sample_method"] = args.draft_sample_method
+        if args.draft_topk is not None:
+            speculative_config["dspark_draft_topk"] = args.draft_topk
         if args.worker == "treespark":
             speculative_config["treespark"] = {
-                "max_nodes": 16,
-                "max_children": 3,
-                "theta": 0.0,
+                "max_nodes": args.max_nodes,
+                "max_children": args.max_children,
+                "theta": args.theta,
             }
         options["speculative_config"] = speculative_config
 
     llm = LLM(**options)
-    result = {"mode": args.worker, "engine_options": options, "cases": {}}
+    resolved_async = llm.llm_engine.vllm_config.scheduler_config.async_scheduling
+    if resolved_async != args.async_scheduling:
+        raise RuntimeError("The engine did not use the requested scheduling mode")
+    result = {
+        "mode": args.worker,
+        "execution": args.execution,
+        "engine_options": options,
+        "validation": {
+            "max_tokens": args.max_tokens,
+            "ignore_eos": not args.respect_eos,
+            "sampling_cases": CASES,
+        },
+        "cases": {},
+    }
     for case, sampling in CASES.items():
         print(f"RUN {args.worker}/{case}", flush=True)
         before = read_metrics(llm)
@@ -95,7 +178,7 @@ def run_worker(args: argparse.Namespace) -> None:
             SamplingParams(
                 **sampling,
                 max_tokens=args.max_tokens,
-                ignore_eos=True,
+                ignore_eos=not args.respect_eos,
                 logprobs=5,
                 seed=17,
             ),
@@ -108,7 +191,9 @@ def run_worker(args: argparse.Namespace) -> None:
         for prompt, output in zip(PROMPTS, outputs):
             completion = output.outputs[0]
             tokens = list(completion.token_ids)
-            if len(tokens) != args.max_tokens:
+            if len(tokens) > args.max_tokens or (
+                not args.respect_eos and len(tokens) != args.max_tokens
+            ):
                 raise RuntimeError(
                     f"{args.worker}/{case}: expected {args.max_tokens} tokens, "
                     f"got {len(tokens)}; finish_reason={completion.finish_reason}"
@@ -119,8 +204,11 @@ def run_worker(args: argparse.Namespace) -> None:
             records.append(
                 {
                     "prompt": prompt,
+                    "prompt_token_ids": output.prompt_token_ids,
                     "token_ids": tokens,
                     "text": completion.text,
+                    "finish_reason": completion.finish_reason,
+                    "stop_reason": completion.stop_reason,
                     "logprobs": [
                         {
                             str(token): float(value.logprob)
@@ -132,85 +220,201 @@ def run_worker(args: argparse.Namespace) -> None:
             )
         metrics = {key: after[key] - before[key] for key in METRICS}
         result["cases"][case] = {"outputs": records, "metrics": metrics}
+        result["worker_execution"] = llm.collective_rpc(worker_execution_state)
         write_json(args.output_dir / f"{args.worker}.json", result)
         print(f"DONE {args.worker}/{case}: {metrics}", flush=True)
 
 
-def compare(args: argparse.Namespace) -> bool:
-    results = {
-        mode: json.loads((args.output_dir / f"{mode}.json").read_text(encoding="utf-8"))
-        for mode in MODES
-    }
-    report = {"logprob_atol": args.logprob_atol, "comparisons": [], "passed": True}
-    for mode in MODES[1:]:
-        for case in CASES:
-            reference = results["target"]["cases"][case]["outputs"]
-            actual = results[mode]["cases"][case]["outputs"]
-            mismatches = []
-            max_error = 0.0
-            for prompt_index, (expected, observed) in enumerate(
-                zip(reference, actual, strict=True)
-            ):
-                for position, (want, got) in enumerate(
-                    zip(expected["token_ids"], observed["token_ids"], strict=True)
-                ):
-                    context = {"prompt_index": prompt_index, "position": position}
-                    if want != got:
-                        mismatches.append(
-                            {
-                                **context,
-                                "kind": "token",
-                                "expected": want,
-                                "actual": got,
-                                "target_logprobs": expected["logprobs"][position],
-                                "actual_logprobs": observed["logprobs"][position],
-                            }
-                        )
-                        # After the first divergence the contexts differ.
-                        break
-                    left = expected["logprobs"][position][str(want)]
-                    right = observed["logprobs"][position][str(got)]
-                    error = abs(left - right)
-                    max_error = max(max_error, error)
-                    if not math.isclose(
-                        left, right, rel_tol=0, abs_tol=args.logprob_atol
-                    ):
-                        mismatches.append(
-                            {
-                                **context,
-                                "kind": "sampled_token_logprob",
-                                "expected": left,
-                                "actual": right,
-                            }
-                        )
+def compare_outputs(reference: list, actual: list, atol: float) -> tuple[list, float]:
+    mismatches = []
+    max_error = 0.0
+    if len(reference) != len(actual):
+        mismatches.append(
+            {"kind": "request_count", "expected": len(reference), "actual": len(actual)}
+        )
+    for prompt_index, (expected, observed) in enumerate(zip(reference, actual)):
+        context = {"prompt_index": prompt_index}
+        if expected["prompt"] != observed["prompt"] or (
+            "prompt_token_ids" in expected
+            and expected["prompt_token_ids"] != observed.get("prompt_token_ids")
+        ):
+            mismatches.append({**context, "kind": "input_mismatch"})
+            continue
+        if len(expected["token_ids"]) != len(observed["token_ids"]):
+            mismatches.append(
+                {
+                    **context,
+                    "kind": "output_length",
+                    "expected": len(expected["token_ids"]),
+                    "actual": len(observed["token_ids"]),
+                }
+            )
+        for position, (want, got) in enumerate(
+            zip(expected["token_ids"], observed["token_ids"])
+        ):
+            context = {"prompt_index": prompt_index, "position": position}
+            if want != got:
+                mismatches.append(
+                    {**context, "kind": "token", "expected": want, "actual": got}
+                )
+                # After the first divergence the contexts differ.
+                break
+            left = expected["logprobs"][position][str(want)]
+            right = observed["logprobs"][position][str(got)]
+            max_error = max(max_error, abs(left - right))
+            if not math.isclose(left, right, rel_tol=0, abs_tol=atol):
+                mismatches.append(
+                    {
+                        **context,
+                        "kind": "sampled_token_logprob",
+                        "expected": left,
+                        "actual": right,
+                    }
+                )
+        if "finish_reason" in expected and expected["finish_reason"] != observed.get(
+            "finish_reason"
+        ):
+            mismatches.append({"prompt_index": prompt_index, "kind": "finish_reason"})
+    return mismatches, max_error
 
-            metrics = results[mode]["cases"][case]["metrics"]
-            rounds = metrics["draft_rounds"]
-            nodes = metrics["verified_nodes"]
-            if rounds <= 0 or nodes <= 0 or metrics["accepted_tokens"] <= 0:
-                mismatches.append({"kind": "speculation_not_exercised"})
-            if mode == "treespark" and nodes <= 7 * rounds:
-                mismatches.append({"kind": "tree_width_not_exercised"})
+
+def reference_mismatches(reference: dict, actual: dict) -> list:
+    mismatches = []
+    ignored = {"enforce_eager", "compilation_config"}
+    expected_options = {
+        key: value
+        for key, value in reference["engine_options"].items()
+        if key not in ignored
+    }
+    actual_options = {
+        key: value
+        for key, value in actual["engine_options"].items()
+        if key not in ignored
+    }
+    if not reference["engine_options"].get("enforce_eager"):
+        mismatches.append({"kind": "reference_is_not_eager"})
+    if expected_options != actual_options:
+        mismatches.append({"kind": "reference_engine_options_differ"})
+    expected_validation = reference.get("validation")
+    if expected_validation is not None:
+        if expected_validation != actual["validation"]:
+            mismatches.append({"kind": "reference_sampling_options_differ"})
+    elif not actual["validation"]["ignore_eos"] or any(
+        len(record["token_ids"]) != actual["validation"]["max_tokens"]
+        for case in reference["cases"].values()
+        for record in case["outputs"]
+    ):
+        mismatches.append({"kind": "legacy_reference_output_cap_or_eos_differ"})
+    return mismatches
+
+
+def compare(args: argparse.Namespace) -> bool:
+    def load(directory):
+        return {
+            mode: json.loads((directory / f"{mode}.json").read_text(encoding="utf-8"))
+            for mode in MODES
+        }
+
+    results = load(args.output_dir)
+    eager_results = load(args.reference_dir) if args.reference_dir else None
+    report = {
+        "execution": args.execution,
+        "reference_dir": str(args.reference_dir) if args.reference_dir else None,
+        "logprob_atol": args.logprob_atol,
+        "comparisons": [],
+        "coverage": [],
+        "passed": True,
+    }
+    comparisons = [(mode, "target", results["target"]) for mode in MODES[1:]]
+    if eager_results is not None:
+        comparisons.extend(
+            (mode, "eager_same_mode", eager_results[mode]) for mode in MODES
+        )
+    for mode, reference_kind, reference_result in comparisons:
+        for case in CASES:
+            reference = reference_result["cases"][case]["outputs"]
+            actual = results[mode]["cases"][case]["outputs"]
+            mismatches, max_error = compare_outputs(
+                reference, actual, args.logprob_atol
+            )
+            if reference_kind == "eager_same_mode":
+                mismatches = (
+                    reference_mismatches(reference_result, results[mode]) + mismatches
+                )
             passed = not mismatches
             report["passed"] &= passed
             report["comparisons"].append(
                 {
                     "mode": mode,
                     "case": case,
+                    "reference": reference_kind,
                     "passed": passed,
+                    "input_token_ids_checked": all(
+                        "prompt_token_ids" in record for record in reference
+                    ),
                     "max_sampled_token_logprob_error": max_error,
-                    "metrics": metrics,
                     "mismatches": mismatches,
                 }
             )
             status = "PASS" if passed else "FAIL"
             print(
-                f"{status} {mode}/{case}: "
+                f"{status} {mode}/{case} vs {reference_kind}: "
                 f"max_logprob_error={max_error:.6f}, mismatches={len(mismatches)}",
                 flush=True,
             )
             if mismatches:
                 print(f"First mismatch: {mismatches[0]}", flush=True)
+
+    require_default_coverage = (
+        args.max_tokens == 64
+        and not args.respect_eos
+        and args.max_nodes == 16
+        and args.max_children == 3
+        and args.theta == 0
+        and (args.draft_topk is None or args.draft_topk > 1)
+    )
+    for mode in MODES[1:]:
+        for case in CASES:
+            metrics = results[mode]["cases"][case]["metrics"]
+            rounds = metrics["draft_rounds"]
+            nodes = metrics["verified_nodes"]
+            speculation = rounds > 0 and nodes > 0 and metrics["accepted_tokens"] > 0
+            wide_tree = mode == "treespark" and rounds > 0 and nodes > 7 * rounds
+            passed = not require_default_coverage or (
+                speculation and (mode != "treespark" or wide_tree)
+            )
+            required = require_default_coverage
+            expected_tree_shape = None
+            if mode == "treespark" and args.max_tokens == 64 and not args.respect_eos:
+                if args.theta == 1:
+                    required = True
+                    expected_tree_shape = "empty"
+                    passed = nodes == 0 and metrics["accepted_tokens"] == 0
+                    if args.async_scheduling:
+                        passed &= rounds > 0
+                elif args.draft_topk == 1:
+                    required = True
+                    expected_tree_shape = "chain"
+                    passed = speculation and nodes <= 7 * rounds
+            report["passed"] &= passed
+            report["coverage"].append(
+                {
+                    "mode": mode,
+                    "case": case,
+                    "required": required,
+                    "passed": passed,
+                    "expected_tree_shape": expected_tree_shape,
+                    "speculation_exercised": speculation,
+                    "average_tree_width_above_seven": wide_tree,
+                    "metrics": metrics,
+                }
+            )
+            print(
+                f"COVERAGE {mode}/{case}: speculation={speculation}, "
+                f"wide_tree={wide_tree}, required={required}, "
+                f"expected_tree_shape={expected_tree_shape}",
+                flush=True,
+            )
     write_json(args.output_dir / "comparison.json", report)
     return report["passed"]
 
@@ -225,6 +429,45 @@ def main() -> int:
     )
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument(
+        "--execution",
+        choices=EXECUTIONS,
+        default="eager",
+        help="Model compilation and CUDA graph execution to validate",
+    )
+    parser.add_argument("--max-nodes", type=int, default=16)
+    parser.add_argument(
+        "--async-scheduling",
+        action="store_true",
+        help="Validate async scheduling for all three modes",
+    )
+    parser.add_argument(
+        "--generic-attention",
+        action="store_true",
+        help="Use 16-token KV pages and 32-token Flex blocks in all modes",
+    )
+    parser.add_argument("--max-children", type=int, default=3)
+    parser.add_argument("--theta", type=float, default=0.0)
+    parser.add_argument(
+        "--draft-sample-method",
+        choices=("greedy", "probabilistic"),
+        help="Draft policy for DSpark and TreeSpark; omit to use vLLM's default",
+    )
+    parser.add_argument(
+        "--draft-topk",
+        type=int,
+        help="Project the Markov head onto the top-k base-logit candidates",
+    )
+    parser.add_argument(
+        "--respect-eos",
+        action="store_true",
+        help="Allow EOS to terminate a request before --max-tokens",
+    )
+    parser.add_argument(
+        "--reference-dir",
+        type=Path,
+        help="Also compare with same-mode JSON outputs from an eager validation run",
+    )
+    parser.add_argument(
         "--logprob-atol",
         type=float,
         default=0.1,
@@ -238,8 +481,16 @@ def main() -> int:
     )
     parser.add_argument("--worker", choices=MODES, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if not 8 <= args.max_tokens <= 256:
-        parser.error("--max-tokens must be between 8 and 256")
+    if args.draft_topk is not None and args.draft_topk < 1:
+        parser.error("--draft-topk must be positive")
+    if not 1 <= args.max_tokens <= 256:
+        parser.error("--max-tokens must be between 1 and 256")
+    if not 1 <= args.max_nodes <= 256:
+        parser.error("--max-nodes must be between 1 and 256")
+    if args.max_children < 1:
+        parser.error("--max-children must be positive")
+    if not math.isfinite(args.theta) or not 0 <= args.theta <= 1:
+        parser.error("--theta must be finite and between 0 and 1")
     if not math.isfinite(args.logprob_atol) or args.logprob_atol < 0:
         parser.error("--logprob-atol must be finite and non-negative")
     for field in ("target", "draft"):
@@ -248,6 +499,11 @@ def main() -> int:
             parser.error(f"Missing local checkpoint: {path / 'config.json'}")
         setattr(args, field, path)
     args.output_dir = args.output_dir.resolve()
+    if args.reference_dir:
+        args.reference_dir = args.reference_dir.resolve()
+        for mode in MODES:
+            if not (args.reference_dir / f"{mode}.json").is_file():
+                parser.error(f"Missing reference results: {args.reference_dir / mode}")
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
     if args.worker:
@@ -269,11 +525,29 @@ def main() -> int:
             str(args.draft),
             "--max-tokens",
             str(args.max_tokens),
+            "--execution",
+            args.execution,
+            "--max-nodes",
+            str(args.max_nodes),
+            "--max-children",
+            str(args.max_children),
+            "--theta",
+            str(args.theta),
             "--worker",
             mode,
             "--output-dir",
             str(args.output_dir),
         ]
+        if args.respect_eos:
+            command.append("--respect-eos")
+        if args.async_scheduling:
+            command.append("--async-scheduling")
+        if args.generic_attention:
+            command.append("--generic-attention")
+        if args.draft_sample_method is not None:
+            command.extend(["--draft-sample-method", args.draft_sample_method])
+        if args.draft_topk is not None:
+            command.extend(["--draft-topk", str(args.draft_topk)])
         completed = subprocess.run(command, check=False)
         if completed.returncode:
             print(f"FAIL {mode}: subprocess exit={completed.returncode}", flush=True)

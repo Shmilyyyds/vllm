@@ -83,6 +83,16 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+def can_schedule_treespark(request: Request) -> bool:
+    """Whether the request's processors can verify branch-specific histories."""
+    params = request.sampling_params
+    return (
+        params is not None
+        and not request.use_structured_output
+        and params.thinking_token_budget is None
+    )
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -2275,6 +2285,19 @@ class Scheduler(SchedulerInterface):
         kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        num_valid_spec_tokens = model_runner_output.num_valid_spec_tokens
+        num_invalid_spec_tokens = scheduler_output.num_invalid_spec_tokens
+        if num_valid_spec_tokens is not None:
+            num_invalid_spec_tokens = dict(num_invalid_spec_tokens or {})
+            for req_id, num_valid in num_valid_spec_tokens.items():
+                reserved = len(
+                    scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())
+                )
+                assert 0 <= num_valid <= reserved
+                num_invalid_spec_tokens[req_id] = (
+                    num_invalid_spec_tokens.get(req_id, 0) + reserved - num_valid
+                )
+                assert num_invalid_spec_tokens[req_id] <= reserved
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -2354,6 +2377,11 @@ class Scheduler(SchedulerInterface):
                 num_draft_tokens = len(scheduled_spec_token_ids)
                 num_sampled = self.num_sampled_tokens_per_step
                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                if (
+                    num_valid_spec_tokens is not None
+                    and req_id in num_valid_spec_tokens
+                ):
+                    assert num_accepted <= num_valid_spec_tokens[req_id]
                 num_rejected = num_draft_tokens - num_accepted
                 # Rejections roll back num_computed_tokens (and, under async
                 # scheduling, num_output_placeholders, which covers the spec
@@ -2368,18 +2396,16 @@ class Scheduler(SchedulerInterface):
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
                     num_accepted_tokens=num_accepted,
-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
+                    num_invalid_spec_tokens=num_invalid_spec_tokens,
                     request_id=req_id,
                 )
                 if request.spec_decode_metrics is not None:
-                    # Exclude grammar-invalidated drafts from the proposed
-                    # count, mirroring make_spec_decoding_stats; the accepted
+                    # Exclude grammar-invalidated drafts and unused reserved
+                    # slots, mirroring make_spec_decoding_stats; the accepted
                     # bucket (j) is unaffected.
                     adj_draft_tokens = num_draft_tokens
-                    if scheduler_output.num_invalid_spec_tokens:
-                        adj_draft_tokens -= (
-                            scheduler_output.num_invalid_spec_tokens.get(req_id, 0)
-                        )
+                    if num_invalid_spec_tokens:
+                        adj_draft_tokens -= num_invalid_spec_tokens.get(req_id, 0)
                     request.spec_decode_metrics.observe(
                         num_draft_tokens=adj_draft_tokens,
                         num_accepted=num_accepted,
@@ -2861,6 +2887,12 @@ class Scheduler(SchedulerInterface):
         if self.ec_connector is not None:
             self.ec_connector.update_state_after_free(request, input_id)
 
+    def _can_schedule_draft_tokens(self, request: Request) -> bool:
+        spec = self.vllm_config.speculative_config
+        if spec is None or spec.treespark is None:
+            return True
+        return can_schedule_treespark(request)
+
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
@@ -2877,18 +2909,9 @@ class Scheduler(SchedulerInterface):
                     request.spec_token_ids = []
                 continue
 
-            spec = self.vllm_config.speculative_config
-            if spec is not None and spec.treespark is not None:
-                params = request.sampling_params
-                # The ordinary sampler handles path-dependent processors
-                # until they can consume ancestor history in the tree.
-                if (
-                    request.use_structured_output
-                    or params is None
-                    or params.thinking_token_budget is not None
-                ):
-                    request.spec_token_ids = []
-                    continue
+            if not self._can_schedule_draft_tokens(request):
+                request.spec_token_ids = []
+                continue
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(
@@ -2898,6 +2921,11 @@ class Scheduler(SchedulerInterface):
     def update_draft_token_ids_in_output(
         self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
     ) -> None:
+        spec = self.vllm_config.speculative_config
+        if spec is not None and spec.treespark is not None:
+            # Tree topology belongs to the worker. Structured-output requests
+            # use ordinary decode, so their grammar needs no tree token IDs.
+            return
         num_invalid_spec_tokens: dict[str, int] = {}
 
         sched_spec_tokens = scheduler_output.scheduled_spec_decode_tokens

@@ -46,7 +46,12 @@ class AsyncScheduler(Scheduler):
             )
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = self._spec_token_placeholders
+            # TreeSpark reserves a node budget; the worker rejects unused slots.
+            request.spec_token_ids = (
+                self._spec_token_placeholders
+                if self._can_schedule_draft_tokens(request)
+                else []
+            )
 
             if self.use_v2_model_runner:
                 # Set the next step index in which this request is eligible to be

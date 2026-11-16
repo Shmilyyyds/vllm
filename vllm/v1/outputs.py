@@ -310,6 +310,11 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # Actual draft nodes evaluated per request, excluding reserved padding.
+    # TreeSpark may use fewer nodes than async scheduling reserved. Native
+    # proposers leave this unset and use the scheduled draft count for metrics.
+    num_valid_spec_tokens: dict[str, int] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

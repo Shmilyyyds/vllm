@@ -164,6 +164,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
 from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     requires_aux_hidden_states,
@@ -301,6 +302,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Speculative decoding.
         self.speculator = None
+        self.tree_attention_buffers: TreeAttentionBuffers | None = None
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
@@ -738,6 +740,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     "--attention-backend FLEX_ATTENTION on the target model. "
                     f"Unsupported target groups: {', '.join(sorted(unsupported))}"
                 )
+            self.tree_attention_buffers = TreeAttentionBuffers(
+                self.max_num_reqs,
+                self.speculator.tree_config.max_nodes,
+                self.device,
+                self.max_num_tokens,
+            )
+            self.tree_attention_buffers.bind(self.attn_groups, target_attn_layer_names)
         additional_attn_cg_support = self.model_state.get_additional_cg_support()
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
@@ -811,7 +820,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cudagraph_mode,
             decode_query_len=self.decode_query_len,
             lora_capture_cases=self.lora_capture_cases,
-            varlen_decode=self.adaptive_verification is not None,
+            varlen_decode=(
+                self.adaptive_verification is not None
+                or self.tree_attention_buffers is not None
+            ),
             ubatch_runner=self.ubatch_runner,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
@@ -1175,6 +1187,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        prepare_capture_inputs=(
+                            self.tree_attention_buffers.prepare_capture
+                            if self.tree_attention_buffers is not None
+                            else None
+                        ),
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1220,6 +1237,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return cuda_graph_size
 
     def _remove_request(self, req_id: str) -> bool:
+        if isinstance(self.speculator, TreeSparkSpeculator):
+            self.speculator.trees.pop(req_id, None)
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
@@ -1249,8 +1268,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
         for req_id in sorted(finished_req_ids):
-            if isinstance(self.speculator, TreeSparkSpeculator):
-                self.speculator.trees.pop(req_id, None)
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
@@ -2002,6 +2019,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         attn_metadata = None
         slot_mappings_by_layer = None
+        if self.tree_attention_buffers is not None:
+            self.tree_attention_buffers.stage(
+                input_batch.treespark, input_batch.positions, input_batch.num_tokens
+            )
         ubatch_state: UBatchState | None = None
         if batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
@@ -2042,22 +2063,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
-            if input_batch.treespark is not None:
-                from vllm.v1.attention.backends.flex_attention import (
-                    FlexAttentionMetadata,
-                )
-
-                assert isinstance(self.speculator, TreeSparkSpeculator)
-                tree = input_batch.treespark
-                for name, metadata in attn_metadata.items():
-                    if name in self.speculator.draft_attn_layer_names:
-                        continue
-                    if not isinstance(metadata, FlexAttentionMetadata):
-                        raise RuntimeError("TreeSpark requires FlexAttention metadata")
-                    metadata.tree_visibility = tree.visibility
-                    metadata.tree_anchor_offsets = tree.anchor_offsets
-                    metadata.mask_mod = metadata.get_mask_mod()
-                    metadata.block_mask = None
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
@@ -2099,8 +2104,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # values above.
             **self.model_state.prepare_inputs(input_batch, self.req_states),
         }
-        if input_batch.treespark is not None:
-            model_inputs["positions"] = input_batch.treespark.positions
+        if self.tree_attention_buffers is not None:
+            model_inputs["positions"] = self.tree_attention_buffers.positions[
+                : input_batch.num_tokens_after_padding
+            ]
         if not self.is_first_pp_rank:
             # Update for non-first PP ranks.
             if not requires_raw_input_tokens(self.model):
@@ -2324,6 +2331,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
+            num_valid_spec_tokens=(
+                {
+                    input_batch.req_ids[i]: count
+                    for i, count in input_batch.treespark.valid_node_counts.items()
+                }
+                if input_batch.treespark is not None
+                else None
+            ),
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
