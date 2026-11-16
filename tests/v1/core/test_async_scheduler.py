@@ -210,8 +210,8 @@ def test_async_actual_node_metrics_preserve_other_requests_when_tree_is_empty():
     ("processor", "can_schedule"),
     [
         ("ordinary", True),
-        ("thinking_zero", False),
-        ("thinking", False),
+        ("thinking_zero", True),
+        ("thinking", True),
         ("structured", False),
         ("pooling", False),
     ],

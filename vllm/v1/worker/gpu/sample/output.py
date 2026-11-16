@@ -29,6 +29,7 @@ def _compact_sampling_mask_kernel(
     logits_row_stride,
     logits_col_stride,
     cu_num_logits_ptr,
+    source_logit_rows_ptr,
     num_sampled_tokens_ptr,
     token_ids_ptr,
     token_ids_row_stride,
@@ -48,6 +49,8 @@ def _compact_sampling_mask_kernel(
         tl.store(counts_ptr + output_row, 0)
         return
     source_row = tl.load(cu_num_logits_ptr + req_idx) + slot_idx
+    if source_logit_rows_ptr is not None:
+        source_row = tl.load(source_logit_rows_ptr + source_row)
 
     count = tl.zeros((), dtype=tl.int32)
 
@@ -105,8 +108,13 @@ class SamplingMaskTensors(NamedTuple):
         num_sampled_tokens: torch.Tensor,
         max_num_kept: int,
         rows_per_request: int = 1,
+        source_logit_rows: torch.Tensor | None = None,
     ) -> SamplingMaskTensors:
-        """Capture committed target supports in fixed request-major slots."""
+        """Capture committed target supports in fixed request-major slots.
+
+        For tree verification, ``cu_num_logits`` indexes ``source_logit_rows``,
+        which maps accepted-path slots to noncontiguous target-logit rows.
+        """
         num_reqs = num_sampled_tokens.shape[0]
         vocab_size = logits.shape[1]
         max_num_kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
@@ -127,6 +135,7 @@ class SamplingMaskTensors(NamedTuple):
             logits.stride(0),
             logits.stride(1),
             cu_num_logits,
+            source_logit_rows,
             num_sampled_tokens,
             token_ids,
             token_ids.stride(0),

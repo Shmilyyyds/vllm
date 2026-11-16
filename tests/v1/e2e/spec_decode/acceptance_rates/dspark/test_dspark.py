@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -379,3 +380,196 @@ def test_dspark_correctness_and_acceptance_rate(
         assert (
             acceptance_len >= config.reference_acceptance_len * REGRESSION_TOLERANCE
         ), f"{context}: {metrics_summary}"
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires CUDA FlexAttention"
+)
+@pytest.mark.parametrize(
+    "execution,async_scheduling", [("eager", False), ("full", True)]
+)
+def test_treespark_thinking_budget_matches_target(
+    vllm_runner, execution, async_scheduling
+):
+    """Budgeted requests must verify trees and force the same end as the target."""
+    prompts = [
+        "What is 17 + 25? Explain your reasoning.\n<think>",
+        "List the first five positive even numbers.\n<think>",
+    ]
+    budgets = [0, 8]
+    params = [
+        SamplingParams(
+            temperature=0,
+            thinking_token_budget=budget,
+            max_tokens=budget + 1,
+            ignore_eos=True,
+            bad_words=["<think>", "</think>"],
+            logprobs=5,
+        )
+        for budget in budgets
+    ]
+    options = dict(
+        enforce_eager=True,
+        async_scheduling=async_scheduling,
+        attention_config={"backend": "FLEX_ATTENTION"},
+        reasoning_parser="qwen3",
+        max_model_len=512,
+        max_num_seqs=2,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+    )
+    with vllm_runner("Qwen/Qwen3-4B", **options) as baseline:
+        llm = baseline.get_llm()
+        end_ids = llm.get_tokenizer().encode("</think>", add_special_tokens=False)
+        assert len(end_ids) == 1
+        expected = llm.generate(prompts, params, use_tqdm=False)
+
+    if execution == "full":
+        options["enforce_eager"] = False
+        options["compilation_config"] = CompilationConfig(
+            mode="VLLM_COMPILE",
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64],
+        )
+    with vllm_runner(
+        "Qwen/Qwen3-4B",
+        speculative_config={
+            "method": "dspark",
+            "model": "deepseek-ai/dspark_qwen3_4b_block7",
+            "num_speculative_tokens": 7,
+            "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+        },
+        **options,
+    ) as runner:
+        llm = runner.get_llm()
+        actual = llm.generate(prompts, params, use_tqdm=False)
+        metrics = llm.get_metrics()
+        assert get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_drafts") > 0
+        assert (
+            get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_draft_tokens")
+            > 0
+        )
+
+    for outputs in (expected, actual):
+        assert len(outputs) == len(budgets)
+        for output, budget in zip(outputs, budgets, strict=True):
+            tokens = output.outputs[0].token_ids
+            assert len(tokens) == budget + 1
+            assert tokens[-1] == end_ids[0]
+            assert end_ids[0] not in tokens[:-1]
+    check_logprobs_close(
+        outputs_0_lst=[
+            (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+            for o in expected
+        ],
+        outputs_1_lst=[
+            (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+            for o in actual
+        ],
+        name_0="target thinking budget",
+        name_1=f"TreeSpark {execution} thinking budget",
+        always_check_logprobs=True,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires CUDA FlexAttention"
+)
+@pytest.mark.parametrize(
+    "execution,async_scheduling", [("eager", False), ("full", True)]
+)
+def test_treespark_sampling_masks_follow_accepted_path(
+    vllm_runner, execution, async_scheduling
+):
+    """Export every accepted target support without changing sampled outputs."""
+    prompts = [
+        "The first five positive even numbers are",
+        "The capital city of France is",
+    ]
+    params = SamplingParams(
+        temperature=0.8,
+        top_k=5,
+        top_p=0.9,
+        seed=17,
+        max_tokens=32,
+        ignore_eos=True,
+        logprobs=5,
+    )
+    options = dict(
+        enforce_eager=execution == "eager",
+        async_scheduling=async_scheduling,
+        attention_config={"backend": "FLEX_ATTENTION"},
+        max_model_len=512,
+        max_num_seqs=2,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        logprobs_mode="processed_logprobs",
+        speculative_config={
+            "method": "dspark",
+            "model": "deepseek-ai/dspark_qwen3_4b_block7",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "probabilistic",
+            "treespark": {"max_nodes": 16, "max_children": 3, "theta": 0.0},
+        },
+    )
+    if execution == "full":
+        options["compilation_config"] = CompilationConfig(
+            mode="VLLM_COMPILE",
+            cudagraph_mode="FULL_AND_PIECEWISE",
+            cudagraph_capture_sizes=[1, 2, 4, 8, 16, 32, 64],
+        )
+    with vllm_runner("Qwen/Qwen3-4B", **options) as baseline:
+        expected = baseline.generate_w_logprobs(prompts, params)
+    with vllm_runner("Qwen/Qwen3-4B", return_sampling_mask=True, **options) as runner:
+        llm = runner.get_llm()
+        outputs = llm.generate(prompts, params, use_tqdm=False)
+        metrics = llm.get_metrics()
+        rounds = get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_drafts")
+        nodes = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_draft_tokens"
+        )
+        accepted = get_spec_decode_metric_value(
+            metrics, "vllm:spec_decode_num_accepted_tokens"
+        )
+        assert rounds > 0 and nodes > 7 * rounds
+        assert 0 < accepted <= nodes
+
+    assert len(outputs) == len(prompts)
+    for output in outputs:
+        completion = output.outputs[0]
+        assert len(completion.token_ids) == params.max_tokens
+        assert completion.sampling_mask is not None
+        assert completion.logprobs is not None
+        masks = completion.sampling_mask.token_ids
+        assert len(masks) == len(completion.token_ids)
+        for token, mask, logprobs in zip(
+            completion.token_ids, masks, completion.logprobs, strict=True
+        ):
+            support = set(mask)
+            finite = {
+                token_id
+                for token_id, value in logprobs.items()
+                if math.isfinite(value.logprob)
+            }
+            assert token in support
+            assert len(mask) == len(support)
+            if len(support) <= params.logprobs:
+                assert finite == support
+            else:
+                # Top-k boundary ties can outgrow the requested logprob list.
+                assert finite <= support and len(finite) >= params.logprobs
+
+    actual = [
+        (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+        for o in outputs
+    ]
+    assert [item[0] for item in actual] == [item[0] for item in expected]
+    check_logprobs_close(
+        outputs_0_lst=expected,
+        outputs_1_lst=actual,
+        name_0="TreeSpark without sampling masks",
+        name_1=f"TreeSpark {execution} with sampling masks",
+        always_check_logprobs=True,
+    )

@@ -198,6 +198,32 @@ def test_sampling_mask_tensors_multirow_request_layout():
     assert result.cu_num_generated_tokens == [0, 1, 3, 7, 7]
 
 
+@pytest.mark.parametrize("max_num_kept", [1, 32])
+def test_sampling_mask_tensors_follow_noncontiguous_tree_paths(max_num_kept):
+    """Only accepted ancestors contribute masks, including in mixed batches."""
+    counts = np.array([3, 0, 1, 2], dtype=np.int32)
+    logits = torch.full((16, 32), -float("inf"), device=DEVICE_TYPE)
+    for row in range(16):
+        logits[row, [row, row + 8, row + 16]] = 0
+    # Request 1 is unfinished prefill: its root has a selected row, but no output.
+    selected_rows = [0, 3, 6, 7, 9, 11, 15]
+    tensors = SamplingMaskTensors.from_logits(
+        logits,
+        torch.tensor([0, 3, 4, 5, 7], dtype=torch.int32, device=DEVICE_TYPE),
+        torch.from_numpy(counts).to(DEVICE_TYPE),
+        max_num_kept=max_num_kept,
+        rows_per_request=4,
+        source_logit_rows=torch.tensor(selected_rows, device=DEVICE_TYPE),
+    )
+    result = tensors.to_cpu_nonblocking().tolists(counts)
+
+    expected = [[row, row + 8, row + 16] for row in [0, 3, 6, 9, 11, 15]]
+    assert result.to_nested_list() == expected
+    assert result.cu_num_generated_tokens == [0, 3, 3, 4, 6]
+    assert result.slice_request(1, 0).to_nested_list() == []
+    assert result.slice_request(3, 2).to_nested_list() == expected[-2:]
+
+
 def test_sampling_mask_preserves_top_k_boundary_ties():
     """When the kept support is wider than `max_num_kept` (e.g. a top-k
     boundary tie keeps more than k logits), the mask must fall back to the

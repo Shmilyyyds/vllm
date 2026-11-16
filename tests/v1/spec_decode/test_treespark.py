@@ -9,9 +9,69 @@ import torch
 from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
 from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
     DraftTree,
+    draft_logits_to_target,
     expand_tree,
     verify_tree,
 )
+
+
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+def test_padded_draft_logits_cannot_propose_target_padding(draft_sample_method):
+    logits = torch.tensor([2.0, 1.0, 100.0, 101.0])
+
+    def conditional(depth, parent):
+        return draft_logits_to_target(logits, 2)
+
+    tree = expand_tree(
+        0,
+        conditional,
+        1.0,
+        0.0,
+        1,
+        2,
+        2,
+        1.0,
+        0.0,
+        torch.Generator().manual_seed(0),
+        draft_sample_method=draft_sample_method,
+    )
+    assert sorted(tree.tokens) == [0, 1]
+
+
+def test_padded_draft_logits_rejection_uses_target_vocabulary():
+    logits = torch.cat((torch.tensor([0.9, 0.1]).log(), torch.tensor([100.0])))
+
+    def conditional(depth, parent):
+        return draft_logits_to_target(logits, 2)
+
+    tree = DraftTree(
+        tokens=[0],
+        parents=[0],
+        depths=[1],
+        conditional=conditional,
+        draft_sample_method="probabilistic",
+    )
+    path, output = verify_tree(
+        tree,
+        1,
+        0,
+        torch.tensor([[0.1, 0.9], [0.5, 0.5]]).log(),
+        1.0,
+        torch.Generator().manual_seed(0),
+    )
+    # The seeded draw rejects token 0; p-q leaves only target token 1.
+    assert path == []
+    assert output == [1]
+
+
+def test_reduced_draft_logits_preserve_target_ids_and_missing_support():
+    logits = torch.tensor([[0.75, 0.25], [0.4, 0.6]]).log()
+    projected = draft_logits_to_target(logits, 4, torch.tensor([2, 0]))
+    expected = torch.tensor([[0.25, 0.0, 0.75, 0.0], [0.6, 0.0, 0.4, 0.0]])
+    torch.testing.assert_close(projected.softmax(dim=-1), expected)
+    assert projected[:, [1, 3]].isneginf().all()
+    with pytest.raises(ValueError, match="requires a target ID mapping"):
+        draft_logits_to_target(logits, 4)
 
 
 def _reserved_tree_input_batch(reserved: int):

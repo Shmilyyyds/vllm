@@ -16,11 +16,12 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejec
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
-from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
     DraftTree,
+    draft_logits_to_target,
     expand_tree,
     verify_tree,
 )
@@ -203,7 +204,7 @@ class TreeSparkBatch:
         lengths = []
         selected_rows = []
         selected_ids = []
-        logprob_offsets = [0]
+        selected_row_offsets = [0]
         for req, slot in enumerate(batch.idx_mapping_np):
             start, end = batch.cu_num_logits_np[req : req + 2].tolist()
             tree = self.trees.get(req)
@@ -234,7 +235,7 @@ class TreeSparkBatch:
             sampled.append(tokens + [-1] * (max_depth + 1 - len(tokens)))
             selected_rows.extend(start + row for row in [0, *path])
             selected_ids.extend(tokens)
-            logprob_offsets.append(len(selected_rows))
+            selected_row_offsets.append(len(selected_rows))
 
         sampled_tensor = torch.tensor(sampled, device=logits.device)
         num_sampled, num_rejected = get_num_sampled_and_rejected(
@@ -246,9 +247,12 @@ class TreeSparkBatch:
         )
         logprobs = None
         dims = sampler.get_logprobs_dims(batch.idx_mapping_np)
+        rows = None
+        if dims is not None or sampler.return_sampling_mask:
+            rows = torch.tensor(selected_rows, dtype=torch.int64, device=logits.device)
         if dims is not None:
             num_logprobs, max_per_req_ids = dims
-            rows = torch.tensor(selected_rows, device=logits.device)
+            assert rows is not None
             source = (
                 processed
                 if sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
@@ -258,11 +262,24 @@ class TreeSparkBatch:
                 source[rows],
                 num_logprobs,
                 torch.tensor(selected_ids, device=logits.device),
-                logprob_offsets,
+                selected_row_offsets,
                 logprob_token_ids_state=sampler.logprob_token_ids_state,
                 expanded_idx_mapping=batch.expanded_idx_mapping[rows],
                 max_per_req_token_ids=max_per_req_ids,
                 logits_mode=sampler.logprobs_mode in ("raw_logits", "processed_logits"),
+            )
+        sampling_mask = None
+        if sampler.return_sampling_mask:
+            assert rows is not None
+            sampling_mask = SamplingMaskTensors.from_logits(
+                processed,
+                torch.tensor(
+                    selected_row_offsets, dtype=torch.int32, device=logits.device
+                ),
+                num_sampled,
+                max_num_kept=int(states.top_k.np[batch.idx_mapping_np].max()),
+                rows_per_request=max_depth + 1,
+                source_logit_rows=rows,
             )
         num_nans = None
         if sampler.compute_nans:
@@ -275,6 +292,7 @@ class TreeSparkBatch:
             num_nans=num_nans,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
+            sampling_mask_tensors=sampling_mask,
         )
 
     @profiled("treespark.commit")
@@ -410,13 +428,12 @@ class TreeSparkSpeculator(DSparkSpeculator):
                 values[depth : depth + 1],
                 indices[depth : depth + 1],
             )
+        target_ids = None
         if self.model.draft_id_to_target_id is not None:
-            ids = self.model.map_draft_to_target(
+            target_ids = self.model.map_draft_to_target(
                 torch.arange(logits.shape[-1], device=logits.device)
             )
-            full = logits.new_full((self.target_vocab_size,), -torch.inf)
-            return full.scatter_(0, ids.long(), logits[0])
-        return logits[0]
+        return draft_logits_to_target(logits[0], self.target_vocab_size, target_ids)
 
     @profiled("treespark.publish")
     def publish(
@@ -448,11 +465,16 @@ class TreeSparkSpeculator(DSparkSpeculator):
                     temperature > 0 and draft_sample_method == "probabilistic"
                 )
                 base = base_logits[i].clone() if probabilistic else base_logits[i]
-                candidates = (
-                    base.topk(self._draft_topk, dim=-1)
-                    if self._draft_topk is not None
-                    else None
-                )
+                candidates = None
+                if self._draft_topk is not None:
+                    candidate_logits = base
+                    if self.model.draft_id_to_target_id is None:
+                        candidate_logits = draft_logits_to_target(
+                            base, self.target_vocab_size
+                        )
+                    candidates = candidate_logits.topk(
+                        min(self._draft_topk, candidate_logits.shape[-1]), dim=-1
+                    )
                 max_children, theta = config.policy(load, temperature)
 
                 def conditional(

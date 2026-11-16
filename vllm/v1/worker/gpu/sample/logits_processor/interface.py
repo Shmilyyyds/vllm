@@ -77,7 +77,7 @@ class LogitsContext:
     # [num_reqs] batch position -> persistent request slot, on the host, for
     # skipping work without a device sync.
     idx_mapping_np: np.ndarray
-    # [num_logits_rows] row -> its offset among the rows of its own request.
+    # [num_logits_rows] chain offset, or ancestor depth with draft_path_rows.
     expanded_local_pos: torch.Tensor
     # [num_logits_rows] token fed to the model at each row's input position.
     input_ids: torch.Tensor

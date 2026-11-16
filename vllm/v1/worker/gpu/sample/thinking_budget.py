@@ -130,6 +130,7 @@ class ThinkingBudgetState:
             self.reasoning_start_token_ids,
             self.natural_reasoning_end_token_ids,
             self.reasoning_end_token_ids,
+            draft_path_rows=ctx.draft_path_rows,
         )
 
 
@@ -142,6 +143,9 @@ def _load_effective_token(
     req_state_idx,
     total_len,
     pos,
+    draft_path_rows_ptr,
+    draft_path_stride,
+    token_idx,
 ):
     if pos < total_len:
         return tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + pos)
@@ -149,6 +153,11 @@ def _load_effective_token(
     # committed last sampled token. Effective draft-prefix positions start at
     # local position 1.
     input_pos = cur_req_first_pos + pos - total_len + 1
+    if draft_path_rows_ptr is not None:
+        # A tree prefix follows ancestors, not neighboring flattened rows.
+        input_pos = tl.load(
+            draft_path_rows_ptr + token_idx * draft_path_stride + (pos - total_len)
+        )
     return tl.load(input_ids_ptr + input_pos)
 
 
@@ -261,6 +270,8 @@ def _thinking_budget_kernel(
     total_len_ptr,
     input_ids_ptr,
     expanded_local_pos_ptr,
+    draft_path_rows_ptr,
+    draft_path_stride,
     cached_last_start_ptr,
     cached_last_end_ptr,
     reasoning_start_token_ids_ptr,
@@ -299,6 +310,9 @@ def _thinking_budget_kernel(
                 req_state_idx,
                 total_len,
                 i + j,
+                draft_path_rows_ptr,
+                draft_path_stride,
+                token_idx,
             )
             start_match = start_match & (actual == expected)
         if start_match:
@@ -319,6 +333,9 @@ def _thinking_budget_kernel(
                 req_state_idx,
                 total_len,
                 i + j,
+                draft_path_rows_ptr,
+                draft_path_stride,
+                token_idx,
             )
             end_match = end_match & (actual == expected)
         if end_match:
@@ -356,6 +373,9 @@ def _thinking_budget_kernel(
                         req_state_idx,
                         total_len,
                         suffix_start + j,
+                        draft_path_rows_ptr,
+                        draft_path_stride,
+                        token_idx,
                     )
                     prefix_match = prefix_match & (actual == expected)
             if prefix_match:
@@ -380,6 +400,7 @@ def apply_thinking_budget(
     reasoning_start_token_ids: torch.Tensor,
     natural_reasoning_end_token_ids: torch.Tensor,
     reasoning_end_token_ids: torch.Tensor,
+    draft_path_rows: torch.Tensor | None = None,
 ) -> None:
     num_tokens = logits.shape[0]
     start_len = reasoning_start_token_ids.shape[0]
@@ -413,6 +434,8 @@ def apply_thinking_budget(
         total_len,
         input_ids,
         expanded_local_pos,
+        draft_path_rows,
+        draft_path_rows.stride(0) if draft_path_rows is not None else 0,
         cached_last_start,
         cached_last_end,
         reasoning_start_token_ids,

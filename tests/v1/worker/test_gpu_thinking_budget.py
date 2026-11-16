@@ -19,7 +19,10 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
+from vllm.v1.worker.gpu.sample.thinking_budget import (
+    ThinkingBudgetState,
+    apply_thinking_budget,
+)
 from vllm.v1.worker.gpu.states import RequestState
 
 DEVICE = torch.device(current_platform.device_type)
@@ -311,3 +314,149 @@ def test_v2_thinking_budget_continues_end_prefix_from_prompt():
 
     assert out[0, END_B] == pytest.approx(1.0e9)
     assert out[0, END_A] == 0
+
+
+def _apply_tree_budget(
+    req_states,
+    input_ids,
+    depths,
+    paths,
+    start_ids,
+    natural_end_ids,
+    end_ids,
+    budget,
+    cache=None,
+):
+    """Exercise the real kernel with committed state and a branched prefix."""
+    slot = req_states.req_id_to_index["req"]
+    if cache is None:
+        cache = (
+            torch.full((4,), -1, dtype=torch.int32, device=DEVICE),
+            torch.full((4,), -1, dtype=torch.int32, device=DEVICE),
+            torch.zeros(4, dtype=torch.int32, device=DEVICE),
+        )
+    budgets = torch.full((4,), -1, dtype=torch.int32, device=DEVICE)
+    budgets[slot] = budget
+
+    def tensor(values):
+        return torch.tensor(values, dtype=torch.int32, device=DEVICE)
+
+    logits = torch.zeros((len(input_ids), VOCAB_SIZE), device=DEVICE)
+    apply_thinking_budget(
+        logits,
+        tensor([slot]),
+        tensor([slot] * len(input_ids)),
+        budgets,
+        req_states.all_token_ids.gpu,
+        req_states.total_len.gpu,
+        tensor(input_ids),
+        tensor(depths),
+        *cache,
+        tensor(start_ids),
+        tensor(natural_end_ids),
+        tensor(end_ids),
+        draft_path_rows=tensor(paths),
+    )
+    return logits.cpu(), cache
+
+
+@pytest.mark.parametrize(
+    ("committed", "input_ids", "depths", "paths", "start", "end", "budget", "forced"),
+    [
+        pytest.param(
+            [1, START, 10, 11, 12],
+            [12, END, 20, 21, 30],
+            [0, 1, 1, 2, 2],
+            [[0, 0], [1, 0], [2, 0], [1, 3], [2, 4]],
+            [START],
+            [END],
+            3,
+            [END, None, END, None, END],
+            id="ended-ancestor-does-not-force-again",
+        ),
+        pytest.param(
+            [1, START, 10, 11, 12],
+            [12, 20, END, 21],
+            [0, 1, 1, 2],
+            [[0, 0], [1, 0], [2, 0], [1, 3]],
+            [START],
+            [END],
+            3,
+            [END, END, None, END],
+            id="ended-sibling-does-not-disable-budget",
+        ),
+        pytest.param(
+            [1, START],
+            [START, 10, 20, 11],
+            [0, 1, 1, 2],
+            [[0, 0], [1, 0], [2, 0], [1, 3]],
+            [START, 10],
+            [END],
+            1,
+            [None, None, None, END],
+            id="start-marker-crosses-committed-tree-boundary",
+        ),
+        pytest.param(
+            [1, START, 10, 11, 12],
+            [12, END_A, 20, END_B, END],
+            [0, 1, 1, 2, 3],
+            [[0, 0, 0], [1, 0, 0], [2, 0, 0], [1, 3, 0], [1, 3, 4]],
+            [START],
+            [END_A, END_B, END],
+            3,
+            [END_A, END_B, END_A, END, None],
+            id="forced-end-continuation-follows-ancestors",
+        ),
+    ],
+)
+def test_v2_thinking_budget_follows_tree_ancestors(
+    committed, input_ids, depths, paths, start, end, budget, forced
+):
+    req_states = _make_req_states(committed)
+    actual, _ = _apply_tree_budget(
+        req_states, input_ids, depths, paths, start, [END], end, budget
+    )
+    expected = torch.zeros_like(actual)
+    for row, token in enumerate(forced):
+        if token is not None:
+            expected[row, token] = 1.0e9
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_v2_thinking_budget_does_not_cache_rejected_tree_markers():
+    committed = [1, START, 10, 11, 12]
+    req_states = _make_req_states(committed)
+    slot = req_states.req_id_to_index["req"]
+    _, cache = _apply_tree_budget(
+        req_states,
+        [12, END, 20, 21],
+        [0, 1, 1, 2],
+        [[0, 0], [1, 0], [2, 0], [2, 3]],
+        [START],
+        [END],
+        [END],
+        3,
+    )
+    assert cache[1][slot].item() == -1
+
+    # Commit the live branch. Its rejected sibling's END must stay invisible.
+    req_states.all_token_ids.stage_write(slot, len(committed), [20, 21])
+    req_states.total_len.stage_write_elem(slot, len(committed) + 2)
+    req_states.apply_staged_writes()
+    actual, _ = _apply_tree_budget(
+        req_states, [21], [0], [[0]], [START], [END], [END], 3, cache
+    )
+    expected = torch.zeros_like(actual)
+    expected[0, END] = 1.0e9
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert cache[1][slot].item() == -1
+
+    # Only the subsequently committed END may disable budget forcing.
+    req_states.all_token_ids.stage_write(slot, len(committed) + 2, [END])
+    req_states.total_len.stage_write_elem(slot, len(committed) + 3)
+    req_states.apply_staged_writes()
+    actual, _ = _apply_tree_budget(
+        req_states, [END], [0], [[0]], [START], [END], [END], 3, cache
+    )
+    torch.testing.assert_close(actual, torch.zeros_like(actual), rtol=0, atol=0)
+    assert cache[1][slot].item() == len(committed) + 2

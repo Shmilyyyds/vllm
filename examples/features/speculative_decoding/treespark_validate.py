@@ -5,6 +5,7 @@
 This checks deterministic token agreement and sampled-token raw logprobs.
 The top-k=1 case exercises stochastic verification with a point-mass target;
 it does not establish correctness for general stochastic distributions.
+With --sampling-mask, only the top-k=1 control runs and logprobs are processed.
 """
 
 import argparse
@@ -38,6 +39,12 @@ METRICS = {
     "verified_nodes": "vllm:spec_decode_num_draft_tokens",
     "accepted_tokens": "vllm:spec_decode_num_accepted_tokens",
 }
+
+
+def sampling_cases(args: argparse.Namespace) -> dict:
+    if args.sampling_mask:
+        return {"stochastic_topk1": CASES["stochastic_topk1"]}
+    return CASES
 
 
 def write_json(path: Path, value) -> None:
@@ -109,6 +116,82 @@ def worker_execution_state(worker) -> dict:
     }
 
 
+def prepare_thinking_prompts(llm) -> tuple[list[dict], list[int]]:
+    tokenizer = llm.get_tokenizer()
+    reasoning = llm.llm_engine.vllm_config.reasoning_config
+    start_ids = list(reasoning.reasoning_start_token_ids or [])
+    end_ids = list(reasoning.reasoning_end_token_ids or [])
+    if not start_ids or len(end_ids) != 1:
+        raise RuntimeError("Thinking validation requires Qwen3 reasoning markers")
+    prompts = []
+    for prompt in PROMPTS:
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        )
+        if rendered.rstrip().endswith("<think>"):
+            rendered = rendered.rstrip()
+        else:
+            rendered += "<think>"
+        tokens = tokenizer.encode(rendered, add_special_tokens=False)
+        if tokens[-len(start_ids) :] != start_ids:
+            raise RuntimeError("The prompt must end exactly at the thinking marker")
+        prompts.append({"prompt_token_ids": tokens})
+    return prompts, end_ids
+
+
+def serialize_logprobs(logprobs, *, sampling_mask: bool) -> list[dict]:
+    records = []
+    for row in logprobs:
+        values = {}
+        for token, value in row.items():
+            score = float(value.logprob)
+            if sampling_mask and score == -math.inf:
+                values[str(token)] = None
+            elif math.isfinite(score):
+                values[str(token)] = score
+            else:
+                raise RuntimeError("Unexpected nonfinite output logprob")
+        records.append(values)
+    return records
+
+
+def validate_sampling_masks(
+    tokens, masks, logprobs, vocab_size: int
+) -> list[list[int]]:
+    if masks is None:
+        raise RuntimeError("Missing sampling masks")
+    if len(masks) != len(tokens):
+        raise RuntimeError("Sampling masks are not aligned with output tokens")
+    for token, support, row in zip(tokens, masks, logprobs, strict=True):
+        if (
+            not support
+            or len(support) != len(set(support))
+            or any(
+                type(value) is not int or not 0 <= value < vocab_size
+                for value in support
+            )
+            or token not in support
+        ):
+            raise RuntimeError("Invalid sampling support or missing sampled token")
+        finite = {
+            token_id for token_id, value in row.items() if math.isfinite(value.logprob)
+        }
+        if finite != set(support):
+            raise RuntimeError("Sampling support disagrees with processed logprobs")
+        if len(support) != 1:
+            raise RuntimeError(
+                "Top-k=1 kept tied logits; this run cannot be a deterministic control"
+            )
+        if token not in row or not math.isclose(
+            row[token].logprob, 0.0, rel_tol=0, abs_tol=1e-5
+        ):
+            raise RuntimeError("A singleton support must have sampled logprob zero")
+    return masks
+
+
 def run_worker(args: argparse.Namespace) -> None:
     from vllm import LLM, SamplingParams
 
@@ -124,9 +207,13 @@ def run_worker(args: argparse.Namespace) -> None:
         gpu_memory_utilization=0.85,
         enable_prefix_caching=False,
         disable_log_stats=False,
-        logprobs_mode="raw_logprobs",
+        logprobs_mode="processed_logprobs" if args.sampling_mask else "raw_logprobs",
         seed=17,
     )
+    if args.sampling_mask:
+        options["return_sampling_mask"] = True
+    if args.thinking_budget is not None:
+        options["reasoning_parser"] = "qwen3"
     if args.generic_attention:
         options["block_size"] = 16
         options["attention_config"]["flex_attn_kv_block_size"] = 32
@@ -159,6 +246,11 @@ def run_worker(args: argparse.Namespace) -> None:
     resolved_async = llm.llm_engine.vllm_config.scheduler_config.async_scheduling
     if resolved_async != args.async_scheduling:
         raise RuntimeError("The engine did not use the requested scheduling mode")
+    prompts = PROMPTS
+    end_ids = None
+    if args.thinking_budget is not None:
+        prompts, end_ids = prepare_thinking_prompts(llm)
+    cases = sampling_cases(args)
     result = {
         "mode": args.worker,
         "execution": args.execution,
@@ -166,17 +258,28 @@ def run_worker(args: argparse.Namespace) -> None:
         "validation": {
             "max_tokens": args.max_tokens,
             "ignore_eos": not args.respect_eos,
-            "sampling_cases": CASES,
+            "sampling_cases": cases,
         },
         "cases": {},
     }
-    for case, sampling in CASES.items():
+    if args.sampling_mask:
+        result["validation"]["sampling_mask"] = True
+    if args.thinking_budget is not None:
+        result["validation"]["thinking_token_budget"] = args.thinking_budget
+        result["validation"]["reasoning_end_token_ids"] = end_ids
+    for case, sampling in cases.items():
         print(f"RUN {args.worker}/{case}", flush=True)
         before = read_metrics(llm)
+        request_options = dict(sampling)
+        if args.thinking_budget is not None:
+            request_options.update(
+                thinking_token_budget=args.thinking_budget,
+                bad_words=["<think>", "</think>"],
+            )
         outputs = llm.generate(
-            PROMPTS,
+            prompts,
             SamplingParams(
-                **sampling,
+                **request_options,
                 max_tokens=args.max_tokens,
                 ignore_eos=not args.respect_eos,
                 logprobs=5,
@@ -201,23 +304,42 @@ def run_worker(args: argparse.Namespace) -> None:
             logprobs = completion.logprobs
             if logprobs is None or len(logprobs) != len(tokens):
                 raise RuntimeError(f"{args.worker}/{case}: missing logprobs")
-            records.append(
-                {
-                    "prompt": prompt,
-                    "prompt_token_ids": output.prompt_token_ids,
-                    "token_ids": tokens,
-                    "text": completion.text,
-                    "finish_reason": completion.finish_reason,
-                    "stop_reason": completion.stop_reason,
-                    "logprobs": [
-                        {
-                            str(token): float(value.logprob)
-                            for token, value in row.items()
-                        }
-                        for row in logprobs
-                    ],
+            record = {
+                "prompt": prompt,
+                "prompt_token_ids": output.prompt_token_ids,
+                "token_ids": tokens,
+                "text": completion.text,
+                "finish_reason": completion.finish_reason,
+                "stop_reason": completion.stop_reason,
+                "logprobs": serialize_logprobs(
+                    logprobs, sampling_mask=args.sampling_mask
+                ),
+            }
+            if args.sampling_mask:
+                record["sampling_mask"] = validate_sampling_masks(
+                    tokens,
+                    completion.sampling_mask.token_ids
+                    if completion.sampling_mask is not None
+                    else None,
+                    logprobs,
+                    llm.llm_engine.vllm_config.model_config.get_vocab_size(),
+                )
+            if args.thinking_budget is not None:
+                assert end_ids is not None
+                end_position = (
+                    tokens.index(end_ids[0]) if end_ids[0] in tokens else None
+                )
+                if end_position != args.thinking_budget:
+                    raise RuntimeError(
+                        f"{args.worker}/{case}: expected forced </think> at output "
+                        f"index {args.thinking_budget}, got {end_position}"
+                    )
+                record["thinking_budget"] = {
+                    "budget": args.thinking_budget,
+                    "forced_end_position": end_position,
+                    "end_token_ids": end_ids,
                 }
-            )
+            records.append(record)
         metrics = {key: after[key] - before[key] for key in METRICS}
         result["cases"][case] = {"outputs": records, "metrics": metrics}
         result["worker_execution"] = llm.collective_rpc(worker_execution_state)
@@ -225,7 +347,14 @@ def run_worker(args: argparse.Namespace) -> None:
         print(f"DONE {args.worker}/{case}: {metrics}", flush=True)
 
 
-def compare_outputs(reference: list, actual: list, atol: float) -> tuple[list, float]:
+def compare_outputs(
+    reference: list,
+    actual: list,
+    atol: float,
+    *,
+    sampling_mask: bool = False,
+    thinking_budget: int | None = None,
+) -> tuple[list, float]:
     mismatches = []
     max_error = 0.0
     if len(reference) != len(actual):
@@ -240,6 +369,32 @@ def compare_outputs(reference: list, actual: list, atol: float) -> tuple[list, f
         ):
             mismatches.append({**context, "kind": "input_mismatch"})
             continue
+        if sampling_mask:
+            for side, record in (("reference", expected), ("actual", observed)):
+                masks = record.get("sampling_mask")
+                if not isinstance(masks, list) or masks != [
+                    [token] for token in record["token_ids"]
+                ]:
+                    mismatches.append(
+                        {**context, "kind": "invalid_sampling_mask", "side": side}
+                    )
+            if expected.get("sampling_mask") != observed.get("sampling_mask"):
+                mismatches.append({**context, "kind": "sampling_mask"})
+        if thinking_budget is not None:
+            for side, record in (("reference", expected), ("actual", observed)):
+                thinking = record.get("thinking_budget", {})
+                end_ids = thinking.get("end_token_ids", [])
+                tokens = record["token_ids"]
+                if (
+                    thinking.get("budget") != thinking_budget
+                    or thinking.get("forced_end_position") != thinking_budget
+                    or len(end_ids) != 1
+                    or end_ids[0] not in tokens
+                    or tokens.index(end_ids[0]) != thinking_budget
+                ):
+                    mismatches.append(
+                        {**context, "kind": "invalid_thinking_budget", "side": side}
+                    )
         if len(expected["token_ids"]) != len(observed["token_ids"]):
             mismatches.append(
                 {
@@ -261,6 +416,12 @@ def compare_outputs(reference: list, actual: list, atol: float) -> tuple[list, f
                 break
             left = expected["logprobs"][position][str(want)]
             right = observed["logprobs"][position][str(got)]
+            if any(
+                not isinstance(score, (int, float)) or not math.isfinite(score)
+                for score in (left, right)
+            ):
+                mismatches.append({**context, "kind": "invalid_sampled_token_logprob"})
+                continue
             max_error = max(max_error, abs(left - right))
             if not math.isclose(left, right, rel_tol=0, abs_tol=atol):
                 mismatches.append(
@@ -317,6 +478,7 @@ def compare(args: argparse.Namespace) -> bool:
 
     results = load(args.output_dir)
     eager_results = load(args.reference_dir) if args.reference_dir else None
+    cases = sampling_cases(args)
     report = {
         "execution": args.execution,
         "reference_dir": str(args.reference_dir) if args.reference_dir else None,
@@ -331,11 +493,15 @@ def compare(args: argparse.Namespace) -> bool:
             (mode, "eager_same_mode", eager_results[mode]) for mode in MODES
         )
     for mode, reference_kind, reference_result in comparisons:
-        for case in CASES:
+        for case in cases:
             reference = reference_result["cases"][case]["outputs"]
             actual = results[mode]["cases"][case]["outputs"]
             mismatches, max_error = compare_outputs(
-                reference, actual, args.logprob_atol
+                reference,
+                actual,
+                args.logprob_atol,
+                sampling_mask=args.sampling_mask,
+                thinking_budget=args.thinking_budget,
             )
             if reference_kind == "eager_same_mode":
                 mismatches = (
@@ -374,7 +540,7 @@ def compare(args: argparse.Namespace) -> bool:
         and (args.draft_topk is None or args.draft_topk > 1)
     )
     for mode in MODES[1:]:
-        for case in CASES:
+        for case in cases:
             metrics = results[mode]["cases"][case]["metrics"]
             rounds = metrics["draft_rounds"]
             nodes = metrics["verified_nodes"]
@@ -396,6 +562,14 @@ def compare(args: argparse.Namespace) -> bool:
                     required = True
                     expected_tree_shape = "chain"
                     passed = speculation and nodes <= 7 * rounds
+            feature_tree_required = (
+                mode == "treespark"
+                and (args.sampling_mask or args.thinking_budget is not None)
+                and args.theta < 1
+            )
+            if feature_tree_required:
+                required = True
+                passed &= rounds > 0 and nodes > 0
             report["passed"] &= passed
             report["coverage"].append(
                 {
@@ -406,6 +580,7 @@ def compare(args: argparse.Namespace) -> bool:
                     "expected_tree_shape": expected_tree_shape,
                     "speculation_exercised": speculation,
                     "average_tree_width_above_seven": wide_tree,
+                    "feature_tree_activity_required": feature_tree_required,
                     "metrics": metrics,
                 }
             )
@@ -445,6 +620,16 @@ def main() -> int:
         action="store_true",
         help="Use 16-token KV pages and 32-token Flex blocks in all modes",
     )
+    parser.add_argument(
+        "--sampling-mask",
+        action="store_true",
+        help="Validate per-token masks and processed logprobs with top-k=1 only",
+    )
+    parser.add_argument(
+        "--thinking-budget",
+        type=int,
+        help="Force Qwen3 to end thinking after this many generated tokens",
+    )
     parser.add_argument("--max-children", type=int, default=3)
     parser.add_argument("--theta", type=float, default=0.0)
     parser.add_argument(
@@ -471,7 +656,7 @@ def main() -> int:
         "--logprob-atol",
         type=float,
         default=0.1,
-        help="Absolute tolerance for sampled-token raw logprobs (default: 0.1)",
+        help="Absolute tolerance for sampled-token logprobs (default: 0.1)",
     )
     parser.add_argument(
         "--output-dir",
@@ -485,6 +670,10 @@ def main() -> int:
         parser.error("--draft-topk must be positive")
     if not 1 <= args.max_tokens <= 256:
         parser.error("--max-tokens must be between 1 and 256")
+    if args.thinking_budget is not None and not (
+        0 <= args.thinking_budget < args.max_tokens
+    ):
+        parser.error("--thinking-budget must be non-negative and below --max-tokens")
     if not 1 <= args.max_nodes <= 256:
         parser.error("--max-nodes must be between 1 and 256")
     if args.max_children < 1:
@@ -544,6 +733,10 @@ def main() -> int:
             command.append("--async-scheduling")
         if args.generic_attention:
             command.append("--generic-attention")
+        if args.sampling_mask:
+            command.append("--sampling-mask")
+        if args.thinking_budget is not None:
+            command.extend(["--thinking-budget", str(args.thinking_budget)])
         if args.draft_sample_method is not None:
             command.extend(["--draft-sample-method", args.draft_sample_method])
         if args.draft_topk is not None:

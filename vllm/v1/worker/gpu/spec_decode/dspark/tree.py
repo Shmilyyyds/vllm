@@ -13,6 +13,21 @@ import torch
 from vllm.profiler.benchmark import profiled
 
 
+def draft_logits_to_target(
+    logits: torch.Tensor,
+    target_vocab_size: int,
+    draft_to_target_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project a draft distribution onto the target's logical vocabulary."""
+    if draft_to_target_ids is None:
+        if logits.shape[-1] < target_vocab_size:
+            raise ValueError("A reduced draft vocabulary requires a target ID mapping")
+        # Full-vocabulary draft heads may include extra physical padding rows.
+        return logits[..., :target_vocab_size]
+    result = logits.new_full((*logits.shape[:-1], target_vocab_size), -torch.inf)
+    return result.index_copy_(-1, draft_to_target_ids.long(), logits)
+
+
 def _log_acceptance(log_q: float, a: float, b: float) -> float:
     if log_q == -math.inf:
         return -math.inf

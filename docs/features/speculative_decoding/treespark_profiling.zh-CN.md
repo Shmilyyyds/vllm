@@ -292,8 +292,10 @@ generic 路径现在会把“部分可见块”和“整块可见块”的索引
 新增的草稿采样策略和草稿 top-k 投影也处于“已实现、待服务器验证”状态。
 单设备异步调度也已实现，**待服务器验证**。调度器预留 M 个节点位置，worker
 只验证实际生成的 K 个节点；多出的 M−K 个位置必须回滚，不能计入提议节点数。
-空树仍生成一个普通目标 token。结构化输出和思考预算请求仍走普通目标解码，
-与树请求混合运行也不代表这些约束已经支持树验证。Python 构树和验证中的同步
+空树仍生成一个普通目标 token。结构化输出请求仍走普通目标解码，
+与树请求混合运行也不代表语法约束已经支持树验证。思考预算和返回采样候选集合
+已有树路径实现，**待服务器验证**：前者只读取本分支祖先，后者只返回最终接受
+路径的候选集合。Python 构树和验证中的同步
 仍然存在，开启异步调度本身不能证明吞吐提升。
 
 ### 7.1. 准备环境并运行小检查
@@ -327,6 +329,12 @@ git status --short > "$VERIFY_ROOT/git-status.txt"
 
 "$PY" -P -m pytest tests/v1/core/test_async_scheduler.py -v \
   2>&1 | tee "$VERIFY_ROOT/async-scheduler-tests.log"
+
+"$PY" -P -m pytest tests/v1/test_outputs.py -k sampling_mask -v \
+  2>&1 | tee "$VERIFY_ROOT/sampling-mask-tests.log"
+
+"$PY" -P -m pytest tests/v1/worker/test_gpu_thinking_budget.py -v \
+  2>&1 | tee "$VERIFY_ROOT/thinking-budget-tests.log"
 
 "$PY" -P -m pytest -v \
   tests/kernels/test_flex_attention.py::test_flex_full_graph_replay_refreshes_context_and_tree_mask \
@@ -628,3 +636,45 @@ tokens/s，也不能因为稳态更快而省略启动成本。
 将 `VERIFY_ROOT`、`TRACE_ROOT` 和 `PERF_ROOT` 三个目录完整保存。正确性结果、
 真实回放证据、关闭分析器后的吞吐分别回答不同问题，缺少其中一项都不能
 得出“TreeSpark 已完整接入编译和 CUDA Graph，并获得了多少加速”的结论。
+
+### 7.6. 当前 Qwen3 的采样候选集合与思考预算
+
+这两项也是“已实现、待服务器验证”。沿用 7.2 的 `run_validation_case` 函数、
+环境变量和本地模型目录，先执行：
+
+```bash
+run_validation_case masks --sampling-mask
+run_validation_case thinking-zero --thinking-budget 0
+run_validation_case thinking-eight --thinking-budget 8
+run_validation_case async-masks-thinking \
+  --async-scheduling --sampling-mask --thinking-budget 8
+```
+
+每组仍比较 eager、compile、piecewise、full，保持自己的 eager 基线。
+`--sampling-mask` 只运行 `temperature=0.8, top_k=1` 的确定性对照，改为返回
+processed logprobs：每个 token 的候选集合应只包含自己，采样 logprob 应为 0。
+被过滤词的 `-inf` 在 JSON 中保存为 `null`，不能误当成实际输出词的概率。
+这组检查不能代替一般随机分布验证。
+
+思考预算组使用 Qwen3 聊天模板，补齐输入末尾的 `<think>`，屏蔽自然生成的
+起止标记，让预算机制负责强制输出 `</think>`。预算 0 时它应是第 1 个输出
+token，预算 8 时应是第 9 个。检查每条输出的 `thinking_budget` 记录以及
+`comparison.json`；非空树配置还必须有真实提议轮次和节点，不能仅靠退回普通
+解码通过。保留默认 64-token 上限，不要把 `--max-tokens 1` 用作树活动验收。
+
+7.1 中的 GPU 小测试分别覆盖非连续接受路径、无输出的预填充、紧凑候选列表和
+位图回退，以及兄弟分支隔离、跨边界的多 token 标记、被拒分支不污染历史。
+仓库还新增了两项真实 LLM 回归（eager/sync 和 full/async）；在测试模型缓存
+已经就绪的环境运行：
+
+```bash
+"$PY" -P -m pytest -v \
+  tests/v1/e2e/spec_decode/acceptance_rates/dspark/test_dspark.py \
+  -k 'treespark_thinking_budget or treespark_sampling_masks' \
+  2>&1 | tee "$VERIFY_ROOT/feature-llm-tests.log"
+```
+
+这些 pytest 用例通过模型仓库名称加载权重；前面的 validator 命令明确使用
+你的本地 checkpoint。采样候选集合的 LLM 回归另用 `top_k=5, top_p=0.9`，
+检查候选集合与处理后 logprobs 对齐，并对照开启/关闭记录时的 TreeSpark 输出。
+这仍不能代替完整的随机分布和模型准确率评估。当前不扩展其他模型。

@@ -86,11 +86,7 @@ logger = init_logger(__name__)
 def can_schedule_treespark(request: Request) -> bool:
     """Whether the request's processors can verify branch-specific histories."""
     params = request.sampling_params
-    return (
-        params is not None
-        and not request.use_structured_output
-        and params.thinking_token_budget is None
-    )
+    return params is not None and not request.use_structured_output
 
 
 class Scheduler(SchedulerInterface):

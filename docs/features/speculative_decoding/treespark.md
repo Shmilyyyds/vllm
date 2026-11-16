@@ -48,8 +48,7 @@ requests walk the target's preferred path. Stochastic verification uses recursiv
 rejection; probabilistic drafting uses ordered without-replacement sibling
 proposals, while greedy drafting uses deterministic proposals. Sampling
 parameters and logprobs use the target sampler's logits processing.
-Structured output and thinking token budgets currently use ordinary
-target decoding for those requests.
+Structured-output requests currently use ordinary target decoding.
 
 The current source changes implement model compilation, target piecewise graphs,
 and full target/draft graph execution, including direct and generic FlexAttention
@@ -70,10 +69,24 @@ distribution. It is distinct from the target request's `SamplingParams.top_k`.
 Async scheduling is also **implemented, awaiting server validation**. The worker
 keeps each request's tree while the scheduler reserves a node budget. Unused
 slots are rejected without counting them as proposed nodes. Empty trees still
-produce an ordinary target token. Structured-output and thinking-budget requests
-continue to use ordinary target decoding, including in mixed batches; this is
-not tree support for those constraints. Host tree construction and verification
+produce an ordinary target token. Structured-output requests continue to use
+ordinary target decoding, including in mixed batches; this is not tree support
+for grammar constraints. Host tree construction and verification
 still synchronize, so enabling async scheduling is not a speedup claim.
+
+Thinking token budgets and returned sampling masks are also **implemented,
+awaiting server validation**. Budget enforcement reads each candidate's own
+ancestor tokens, including multi-token reasoning markers, and updates the
+marker cache only from committed history. Set the usual `reasoning_parser` or
+`reasoning_config` and request `SamplingParams(thinking_token_budget=...)`.
+These requests now remain eligible for tree proposals.
+
+For sampling masks, set `return_sampling_mask=True` and
+`logprobs_mode="processed_logprobs"` on `LLM`, with request `temperature > 0`
+and `top_k > 0`, as required by native vLLM. Each returned mask describes the
+processed target distribution at the corresponding emitted token's accepted
+path position. Rejected sibling rows and unused speculative slots do not
+contribute masks. This does not enable trace replay, which remains excluded.
 
 Parallel execution, KV
 transfer, LoRA, watermarking, and native chain
@@ -107,6 +120,14 @@ modes, in addition to the target-only comparisons. `--respect-eos` and
 `--max-tokens 1` exercise stopping and short output limits; short runs do not
 establish tree or graph coverage. `--max-nodes`, `--max-children` and `--theta`
 select the tree policy without changing its execution mode.
+
+Use `--sampling-mask` to check masks and processed logprobs with the deterministic
+top-k=1 target control. Use `--thinking-budget 0` or `--thinking-budget 8` to
+validate Qwen3's forced reasoning end marker with active tree proposals. Both
+options can be combined and used with `--async-scheduling`. Keep the default
+64-token limit for these checks; a one-token run cannot demonstrate tree
+activity. The separate real-model sampling-mask regression uses a nontrivial
+top-k/top-p support and compares mask-on and mask-off TreeSpark outputs.
 
 Use `--generic-attention` to validate the generic FlexAttention path with
 16-token cache pages and 32-token attention KV blocks. Apply it to both the

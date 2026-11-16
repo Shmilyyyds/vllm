@@ -13,6 +13,12 @@ disables tree proposals or always falls back to ordinary decoding does not
 establish tree support. Combinations already rejected by native DSpark remain
 subject to those native restrictions.
 
+**Current scope (November 16, 2026):** the user has deferred expansion to other
+models. Active implementation and server validation focus on the existing
+Qwen3-4B target and DSpark block7 draft. Other model-family rows below are an
+inventory of deferred gaps; they are not part of the current implementation
+plan and are not claimed as supported.
+
 ## Evidence and completion rules
 
 - **Implemented** below means that a source path exists, not that this audit
@@ -92,13 +98,34 @@ The baseline matrix above is historical. The following source changes are
 | Draft proposal policy | Tree expansion honors native `greedy` and `probabilistic` drafting choices. | Native-policy controls, non-degenerate stochastic validation and model evaluation. |
 | Draft top-k projection | Tree conditionals use the selected base-logit candidates for Markov projection and retained proposal probabilities. | Real checkpoint tests with/without top-k, reduced vocabulary where supported, and general stochastic validation. |
 | Async scheduling | Request-owned trees on the single-device worker; reserved slots are separated from valid nodes for verification, rollback and metrics. Empty trees emit an ordinary target token. | Real async overlap, empty and partially used reservations, cancellation/preemption/reuse, mixed constrained requests, output limits, and direct/generic graph execution. |
+| Thinking token budgets | Marker scans follow each node's ancestor rows; committed-history caches exclude speculative branches. Budgeted requests remain eligible for tree proposals. | CUDA kernel branch isolation and multi-token marker tests, real Qwen3 budget enforcement with nonzero tree activity, and target/native controls in eager and full/async execution. |
+| Sampling masks | The shared support-compaction kernel accepts a row map; TreeSpark supplies accepted-path rows and request boundaries while retaining native validation. | Noncontiguous rows, unfinished prefill, compact/bitmask fallback, real target-support/logprob agreement, output truncation and async delivery. |
+| Qwen3 draft vocabulary | Full draft outputs are restricted to the target's logical vocabulary before candidate top-k and probability normalization; reduced vocabularies retain their target ID mapping. | Four new CPU cases passed for proposal/verification/mapping behavior; real padded/reduced checkpoint validation remains outstanding. |
 
 The scripts still default to synchronous scheduling. The server sequence now
 includes separate `--async-scheduling` groups; their eager references use the
-same scheduling setting. Structured-output and thinking-budget requests use
-ordinary target decoding even in mixed async batches. Host synchronization
+same scheduling setting. Structured-output requests use ordinary target decoding
+even in mixed async batches; thinking budgets now have an ancestor-aware tree
+path. Host synchronization
 remains in tree construction and verification. Remaining baseline gaps stay
 open unless a later implementation and its verification are recorded.
+
+The deferred architecture audit found that Qwen3-Omni's native draft reuses Qwen3's
+DSpark model, but the target uses multidimensional M-RoPE positions while the
+draft requires logical one-dimensional positions. The current tree target
+buffers only handle the latter. Stable multidimensional target buffers and
+per-request position corrections are required before relaxing the model guard.
+Gemma4 additionally needs tree-aware sliding/relative windows, shared KV and
+attention softcap support, which the present FlexAttention path does not supply.
+Qwen3.6's hybrid recurrent layers need independent branch states and accepted
+state commit. These remain implementation gaps, not merely missing tests.
+
+Checkpoint fill-in query preparation is already inherited from native DSpark;
+reduced-vocabulary remapping and model-specific output transforms also have
+source paths. This does not establish compatibility with those models' target
+attention/cache contracts. Native DeepSeek-V4.1 AMD fused sequential drafting
+cannot directly generate tree siblings. A CPU model class that only raises
+`NotImplementedError` is not a demonstrated native capability to match.
 
 Local checks cover Python syntax, Ruff diagnostics, 96 benchmark option
 comparisons against the baseline, 128 additional policy/top-k/async/generic
@@ -114,6 +141,14 @@ through Git and run the
 [server verification sequence](treespark_profiling.zh-CN.md#7-编译与-cuda-graph-接入后的服务器验收)
 in the existing Conda environment.
 
+The follow-up Qwen3 vocabulary selection completed with `4 passed, 26
+deselected`. Syntax checks covered all 13 modified Python files. Synthetic
+validator checks covered valid and invalid masks, nonfinite logprob handling,
+budget marker positions and rejection of runs without required tree activity.
+The new sampling-mask and thinking-budget CUDA tests and real-model regressions
+have not run locally. A dependency failure during test collection does not count
+as an executed regression test.
+
 ### Remaining work order
 
 1. Establish the native controls and extend existing real-model tree tests.
@@ -124,8 +159,8 @@ in the existing Conda environment.
    variable-size dispatch and full target/draft replay for both direct and
    generic FlexAttention. Keep host tree construction outside the graph until
    it has its own verified replacement.
-4. Introduce backend-aware tree attention/cache commit and checkpoint capability
-   contracts. Extend beyond Qwen3 using native architecture fixtures and tests.
+4. Verify the existing Qwen3 checkpoint, target attention and accepted-path cache
+   contracts. Expansion to other model families is deferred by user request.
 5. Validate async proposal publication and request lifecycle ownership. Test
    continuous batching, prefix-cache hits, cancellation and slot reuse under
    real overlap rather than only synchronous single-request execution.

@@ -3222,12 +3222,11 @@ class VllmConfig:
             or self.aux_output_config.enabled
             or model.logits_processors
             or model.enable_trace_replay
-            or model.return_sampling_mask
         ):
             raise ValueError(
                 "TreeSpark does not yet support KV transfer, fast prefill, LoRA, "
                 "watermarking, auxiliary outputs, custom logits processors, "
-                "trace replay, or returning the sampling mask."
+                "or trace replay."
             )
 
     def _validate_adaptive_verification(self) -> None:
