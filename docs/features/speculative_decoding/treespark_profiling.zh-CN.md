@@ -293,6 +293,15 @@ GPU、FlexAttention 配置。默认使用同步调度，另设异步调度验收
 
 表格描述的是传入设置。实际目标模型和草稿模型采用什么模式，还要检查 worker
 状态和生成时间线；`full` 也不表示 Python 构树、验证和 KV 整理全部装进一张图。
+
+benchmark 的每批 token 预算现在不超过 `batch_size × max_model_len`，
+并对所有模式和执行方式使用同一规则。例如 batch size 为 1、序列上限为 384
+时，预算是 384，不再固定为 2048。旧配置在编译预热时会把 2048 个 token
+放入只有 384 个 token 容量的模拟请求，导致 FlexAttention 的 24 列页表与
+128 列掩码不匹配。这是本实验的配置修正，未修复 vLLM 内部对所有超容量
+预热输入的处理。同步修复后应在新目录重跑 eager、compile、full，不能把旧预算
+的 eager 结果直接用于严格消融。实际参数保存在各模式 JSON 的 `engine_options`。
+
 direct 和 generic block-mask builder 的完整图路径都已实现，**待服务器验证**。
 generic 路径现在会把“部分可见块”和“整块可见块”的索引、计数一起更新到固定
 缓冲区，再由已捕获的图读取；构造这些列表仍在图外完成，还需要额外缓冲区显存。

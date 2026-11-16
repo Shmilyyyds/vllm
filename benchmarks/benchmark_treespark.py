@@ -164,12 +164,15 @@ def frontend_config(llm) -> dict:
 
 
 def engine_options(args, max_model_len: int) -> dict:
+    # Compile warmup uses this budget as a dummy batch size. Keep it within
+    # the sequence capacity so each dummy request fits its KV block table.
+    token_budget = min(max(2048, args.batch_size * 65), args.batch_size * max_model_len)
     options = dict(
         model=str(args.target),
         dtype="bfloat16",
         max_model_len=max_model_len,
         max_num_seqs=args.batch_size,
-        max_num_batched_tokens=max(2048, args.batch_size * 65),
+        max_num_batched_tokens=token_budget,
         gpu_memory_utilization=0.85,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,

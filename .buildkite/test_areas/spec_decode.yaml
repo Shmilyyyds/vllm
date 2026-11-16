@@ -553,6 +553,7 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
+    - benchmarks/benchmark_treespark.py
     - vllm/config/
     - vllm/v1/core/sched/
     - vllm/v1/outputs.py
@@ -581,6 +582,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
+      - benchmarks/benchmark_treespark.py
       - vllm/v1/spec_decode/
       - vllm/v1/worker/gpu/spec_decode/
       - vllm/v1/attention/

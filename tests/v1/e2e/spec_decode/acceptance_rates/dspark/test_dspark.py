@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import argparse
 import math
 import re
+import runpy
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -42,6 +45,44 @@ class DSparkCorrectnessConfig:
     enforce_eager: bool = False
     disable_flashinfer_sampler: bool = False
     language_model_only: bool = False
+
+
+def test_treespark_benchmark_compile_short_context(vllm_runner, monkeypatch):
+    """Short-context benchmark warmup must start and preserve eager logprobs."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    benchmark = (
+        Path(__file__).resolve().parents[6] / "benchmarks/benchmark_treespark.py"
+    )
+    engine_options = runpy.run_path(str(benchmark))["engine_options"]
+    args = argparse.Namespace(
+        target="Qwen/Qwen3-4B",
+        draft="deepseek-ai/dspark_qwen3_4b_block7",
+        batch_size=1,
+        worker="adapt0.05",
+        execution="eager",
+        async_scheduling=False,
+        generic_attention=False,
+        draft_sample_method=None,
+        draft_topk=None,
+        profile=None,
+    )
+    prompts = ["The first five positive even numbers are"]
+    options = engine_options(args, max_model_len=384)
+    with vllm_runner(options.pop("model"), **options) as baseline:
+        expected = baseline.generate_greedy_logprobs(prompts, 4, 5)
+
+    args.execution = "compile"
+    options = engine_options(args, max_model_len=384)
+    with vllm_runner(options.pop("model"), **options) as runner:
+        actual = runner.generate_greedy_logprobs(prompts, 4, 5)
+
+    check_logprobs_close(
+        outputs_0_lst=expected,
+        outputs_1_lst=actual,
+        name_0="TreeSpark benchmark eager",
+        name_1="TreeSpark benchmark compile",
+        always_check_logprobs=True,
+    )
 
 
 @pytest.mark.skipif(
