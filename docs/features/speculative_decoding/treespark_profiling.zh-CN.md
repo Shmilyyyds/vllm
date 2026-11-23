@@ -708,3 +708,37 @@ token，预算 8 时应是第 9 个。检查每条输出的 `thinking_budget` �
 你的本地 checkpoint。采样候选集合的 LLM 回归另用 `top_k=5, top_p=0.9`，
 检查候选集合与处理后 logprobs 对齐，并对照开启/关闭记录时的 TreeSpark 输出。
 这仍不能代替完整的随机分布和模型准确率评估。当前不扩展其他模型。
+
+## 8. KV commit A/B
+
+问题只有一个：**完全相同的 TreeSpark，搬同样的 KV，逐个发指令（off）还是打包发（on）更快？**
+off 和 on 的 target、draft 都保持 `full`；`kv_eager` 只指搬 KV 的老办法，不是整个模型回到 eager。
+这次不跳过“原地搬”，也不改 hidden state、验收、起草或 `publish`。图只录“怎么搬”；每一轮仍传入新的起点、终点和本轮“逻辑行号 → 实际缓存槽位”的对照表。启动略多一份录图时间和显存，收益要在服务器上测。
+
+### 先核对答案和时间线
+
+将修改后的 vLLM（包括新增文件）同步到服务器上原来可运行的 checkout。下面使用已有的本地权重和数据。先确认所选卡空闲，否则更换 `CUDA_VISIBLE_DEVICES`。
+
+```bash
+cd /NVME2/liangyy/vllm
+export PY=/NVME2/liangyy/envs/treespark_vllm/bin/python
+export ASSETS=/NVME2/liangyy/TreeSpark
+export CUDA_VISIBLE_DEVICES=2
+"$PY" benchmarks/verify_treespark_kv_commit.py smoke --assets "$ASSETS"
+```
+
+脚本在 `$ASSETS/runs/commit-kv-smoke-*/` 新建 `off/` 和 `on/`，不改旧结果。两边各跑 `chain7` 和 `adapt0.05`，顺序处理请求、固定输入和贪心采样；核对每道题的输出 token ID、结束原因以及每次测量的草稿统计。它还核对**单独采集的那道题**，并检查 trace 中真的分别出现了 `kv_eager` 和 `kv_graph`。失败会返回非零而不是报告加速。默认采集和上次一样：GSM8K 第 9 条（index 8），跳过前 2 次 worker 迭代，最多截 20 次，**不是 20 道题**。想从 prefill 看到答完，在 `smoke` 命令加 `--full-request`（不跳过，最多 256 次迭代；本实验输出限 150 token）。
+
+在 Perfetto 依次打开脚本打印的 `off/traces/<方法>/` 和 `on/traces/<同一方法>/` 下的 `.pt.trace.json[.gz]`。在同一道题中选同样的 `treespark.commit.rows.N.move` 或 `.identity`：`N` 是这一轮接受并搬的草稿行数；`move` 表示至少一行换逻辑位置，`identity` 表示逻辑位置都没变，不是“没有执行搬运”。如果这个窗口没有 `move`，不要拿 `identity` 当真实分叉的证据；改看 `adapt0.05` 的长窗口或换题。
+
+- **先看走哪条路。** 展开 `treespark.commit`：off 的 KV 子段是 `treespark.commit.kv_eager`；on 走新路时是 `treespark.commit.kv_graph`，在对应 CPU 线程的 CUDA Runtime 轨道找同一时间内的 `cudaGraphLaunch`。只在 `target.forward` 里看到图不算。`on` 中出现 `kv_eager` 表示这一次回退；没有接受行的一轮不会有 KV 子段。
+- **再看省在哪里。** 顶层 `treespark.commit` 的宽度是 CPU 到达/离开这段的墙钟时间；不是 GPU 等到做完的时间。在 GPU stream 上看属于这批工作的第一块开始到最后一块结束的跨度，以及下一次 `target.forward` 是否也提早。不同 profiler 可能把图显示成一块或很多子块；不要拿方块数量当加速，也不要把 CPU 和 GPU 时长相加。
+- **真搬对了吗？** `tests/v1/spec_decode/test_treespark.py` 里有跨页搬、源和目标重叠、共享同一块缓存、同长度但地址表变化、连续回放和安全回退的用例；可在装好 pytest 的原环境另外跑：`PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" "$PY" -P -m pytest --noconftest -q tests/v1/spec_decode/test_treespark.py -k kv_commit`。NVIDIA CUDA 环境中，这三项应都是 passed，不能把 skipped 当验证完成。
+
+### 最后单独测速
+
+```bash
+"$PY" benchmarks/verify_treespark_kv_commit.py perf --assets "$ASSETS"
+```
+
+新目录 `commit-kv-perf-*/` 里不启用 profiler。每种方法用同样的 6×17 个完整请求，一次预热、三次正式测量。脚本核对两边的每个 token 和同一方法的验收统计，确认每次正式测量的图回放计数有增长，然后打印 off → on 的 tok/s 中位数、相对变化，以及同机同配置的 `dspark` 参考速度。它不要求 TreeSpark 与 DSpark 的输出逐项相等。`summary.json` 的 `tok_per_s_each` 能看到三次各自的波动；提升若和波动一样大，应在空闲 GPU 上复测，不要宣布胜负。单独使用原 `benchmark_treespark.py` 时，不带 `--commit-kv-cudagraph` 就是老搬法。真有录图错误（如启动显存不足）会报错，不会静默重试；去掉开关可恢复老路径。

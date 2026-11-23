@@ -9,7 +9,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
-from vllm.profiler.benchmark import profiled
+from vllm.profiler.benchmark import commit_path_range, profiled
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
@@ -18,6 +18,10 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
+    TreeKVCommitGraphs,
+    commit_kv_eager,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
     DraftTree,
@@ -302,6 +306,7 @@ class TreeSparkBatch:
         aux_hidden_states: list[torch.Tensor] | None,
         caches: dict[str, torch.Tensor],
         slot_mappings: dict[str, torch.Tensor],
+        kv_graphs: TreeKVCommitGraphs | None = None,
     ) -> None:
         if not self.accepted_src:
             return
@@ -310,18 +315,13 @@ class TreeSparkBatch:
         # Indexing materializes all sources before any destinations are written.
         for hidden in [hidden_states, *(aux_hidden_states or [])]:
             hidden.index_copy_(0, dst, hidden.index_select(0, src))
-        copied = set()
-        for name, cache in caches.items():
-            if cache.data_ptr() in copied:
-                continue
-            copied.add(cache.data_ptr())
-            slots = slot_mappings[name]
-            # FlexAttention stores (blocks, heads, block size, 2 * head size).
-            block_size = cache.shape[2]
-            src_slots, dst_slots = slots[src], slots[dst]
-            cache[dst_slots // block_size, :, dst_slots % block_size] = cache[
-                src_slots // block_size, :, src_slots % block_size
-            ]
+        with commit_path_range(self.accepted_src, self.accepted_dst):
+            if kv_graphs is not None:
+                lo = min(min(self.accepted_src), min(self.accepted_dst))
+                hi = max(max(self.accepted_src), max(self.accepted_dst))
+                if kv_graphs.try_replay(caches, slot_mappings, src, dst, (lo, hi)):
+                    return
+            commit_kv_eager(caches, slot_mappings, src, dst)
 
 
 class TreeSparkSpeculator(DSparkSpeculator):

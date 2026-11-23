@@ -165,6 +165,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     resolve_adaptive_cudagraph_mode,
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
+from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import TreeKVCommitGraphs
 from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     requires_aux_hidden_states,
@@ -303,6 +304,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Speculative decoding.
         self.speculator = None
         self.tree_attention_buffers: TreeAttentionBuffers | None = None
+        self.tree_kv_commit_graphs: TreeKVCommitGraphs | None = None
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
@@ -652,6 +654,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        # Commit graphs bind target KV addresses; never keep them across re-init.
+        self.tree_kv_commit_graphs = None
         # GPUWorker finalizes the PD interleave before KV cache initialization.
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
@@ -1132,6 +1136,44 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
 
+    def _capture_tree_kv_commit(
+        self, spec: TreeSparkSpeculator
+    ) -> TreeKVCommitGraphs | None:
+        manager = self.cudagraph_manager
+        if (
+            not current_platform.is_cuda()
+            or manager is None
+            or not manager.cudagraph_mode.has_full_cudagraphs()
+            or manager.capture_stream is None
+            or self.parallel_config.world_size_across_dp != 1
+            or self.max_num_reqs != 1
+            or self.scheduler_config.async_scheduling
+            or self.model_config.enable_sleep_mode
+        ):
+            return None
+        # build_attn_metadata uses this same group/layer order. The graph stages
+        # one live slot map; only capture when all target layers share a KV group.
+        names_by_group = [
+            [
+                name
+                for group in groups
+                for name in group.layer_names
+                if name not in spec.draft_attn_layer_names
+            ]
+            for groups in self.attn_groups
+        ]
+        groups_with_targets = [names for names in names_by_group if names]
+        if len(groups_with_targets) != 1:
+            return None
+        layers = self.compilation_config.static_forward_context
+        caches = {name: layers[name].kv_cache for name in groups_with_targets[0]}
+        return TreeKVCommitGraphs.capture(
+            caches,
+            min(spec.num_speculative_steps, spec.tree_config.max_nodes),
+            self.max_num_tokens,
+            manager.capture_stream,
+        )
+
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
         return (
@@ -1203,6 +1245,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with use_workspace_lane(self._draft_workspace_lane):
                             self.speculator.capture()
+                        if (
+                            isinstance(self.speculator, TreeSparkSpeculator)
+                            and self.speculator.tree_config.commit_kv_cudagraph
+                        ):
+                            self.tree_kv_commit_graphs = self._capture_tree_kv_commit(
+                                self.speculator
+                            )
+                            if not profile_only:
+                                logger.info(
+                                    "TreeSpark KV commit: %s",
+                                    "graphs captured"
+                                    if self.tree_kv_commit_graphs
+                                    else "eager (capture conditions not met)",
+                                )
                     if self.adaptive_verification is not None and not profile_only:
                         with self.step_timing.collect() as timings:
                             for batch in self.adaptive_verification.batches_to_profile(
@@ -2392,6 +2448,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if name not in self.speculator.draft_attn_layer_names
                 },
                 slot_mappings_by_layer,
+                self.tree_kv_commit_graphs if input_batch.num_reqs == 1 else None,
             )
 
         # Postprocess results and update request states.
@@ -2539,6 +2596,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
         set_offloader(None)
+        self.tree_kv_commit_graphs = None
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None

@@ -56,9 +56,23 @@ block-mask builders. These paths are **implemented, awaiting server validation**
 the earlier eager benchmark is not evidence for their correctness or performance.
 Tree inputs, draft outputs and both partial/full generic block lists use
 persistent storage that is refreshed before replay. Host tree construction,
-verification and accepted-path cache commit remain outside the graphs. Generic
-mask construction also remains outside the graphs and adds persistent-buffer
+verification and accepted-path cache commit remain outside the *forward* graphs.
+Generic mask construction also remains outside the graphs and adds persistent-buffer
 memory; measure its startup and steady-state costs separately.
+
+For a single GPU, a synchronous runner configured with `max_num_seqs=1`, full
+CUDA graphs and one target FlexAttention KV group, `treespark.commit_kv_cudagraph`
+can opt in to a **separate** accepted-path KV copy graph. In the offline benchmark,
+use `--execution full --batch-size 1 --commit-kv-cudagraph`. The default is off.
+There is one recording per accepted length (up to 7 or the configured depth/node
+cap, whichever is smaller). Each replay uses the current source, destination
+and slot mapping. It does not skip identity paths, change hidden-state moves,
+or change drafting, verification, publishing or native DSpark. Unsupported
+sizes, bindings or configurations keep the original eager copy; recording uses
+extra startup time and GPU memory. `get_model_runner_execution_state` reports
+`treespark_commit_kv` (`null` or captured lengths and a cumulative replay count).
+For an output, trace and throughput comparison, see
+[the KV commit A/B walkthrough](treespark_profiling.zh-CN.md#8-kv-commit-ab).
 
 Tree proposals now honor `draft_sample_method` (`greedy` or `probabilistic`) and
 `dspark_draft_topk`. This implementation is also awaiting server validation.

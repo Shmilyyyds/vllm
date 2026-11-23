@@ -7,6 +7,10 @@ import pytest
 import torch
 
 from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
+from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
+    TreeKVCommitGraphs,
+    commit_kv_eager,
+)
 from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
     DraftTree,
     draft_logits_to_target,
@@ -543,3 +547,102 @@ def test_tree_truncated_drafts_preserve_the_target_distribution(
     torch.testing.assert_close(counts / trials, p, atol=0.025, rtol=0)
     torch.testing.assert_close(accepted[:2] / trials, p[:2], atol=0.025, rtol=0)
     assert accepted[2] == 0
+
+
+def _commit_cache(device):
+    # Flex storage is token-major physically, but indexed as (B, H, N, C).
+    return (
+        torch.arange(4 * 4 * 2 * 3, device=device, dtype=torch.float32)
+        .reshape(4, 4, 2, 3)
+        .transpose(1, 2)
+        .to(torch.bfloat16)
+    )
+
+
+def test_kv_commit_eager_snapshots_overlaps_and_moves_shared_storage_once():
+    cache = _commit_cache("cpu")
+    before = cache.clone()
+    slots = torch.tensor([12, 9, 2, 7, 0, 15])
+    # Swap logical rows 1 and 2 (cross-page) and copy another branch to row 3.
+    # Copying row-by-row, or moving a second alias, would destroy the swap.
+    src, dst = torch.tensor([2, 1, 5]), torch.tensor([1, 2, 3])
+    commit_kv_eager(
+        {"a": cache, "alias": cache.detach()}, {"a": slots, "alias": slots}, src, dst
+    )
+    expected = before.clone()
+    for source, dest in [(2, 9), (9, 2), (15, 7)]:
+        sb, so = divmod(source, 4)
+        db, do = divmod(dest, 4)
+        expected[db, :, do] = before[sb, :, so]
+    assert torch.equal(cache, expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="NVIDIA CUDA graph replay",
+)
+def test_kv_commit_graph_refreshes_paths_and_slots_and_preserves_other_rows():
+    cache = _commit_cache("cuda")
+    other = cache.flip((0,))
+    caches = {"a": cache, "alias": cache.detach(), "b": other}
+    a, b = cache.clone(), other.clone()
+    reference = {"a": a, "alias": a.detach(), "b": b}
+    graphs = TreeKVCommitGraphs.capture(caches, 8, 12, torch.cuda.Stream())
+    assert graphs is not None
+    assert torch.equal(cache, a) and torch.equal(other, b)  # capture is not a commit
+
+    # Same bucket twice with different rows and different physical pages, then
+    # switch exact buckets. Queue snapshots without a host sync between replays.
+    paths = [[2, 1, 5], [1, 4, 7], *[list(range(2, 2 + n)) for n in range(1, 8)]]
+    snapshots = []
+    for i, path in enumerate(paths):
+        src = torch.tensor(path, device="cuda")
+        dst = torch.arange(1, len(path) + 1, device="cuda")
+        live = (torch.arange(12, device="cuda") * 5 + i) % 16
+        slots = dict.fromkeys(caches, live[: max(path) + 1])
+        commit_kv_eager(reference, slots, src, dst)
+        assert graphs.try_replay(caches, slots, src, dst, (1, max(path)))
+        snapshots.append((cache.clone(), a.clone(), other.clone(), b.clone()))
+    for actual_a, expected_a, actual_b, expected_b in snapshots:
+        assert torch.equal(actual_a, expected_a) and torch.equal(actual_b, expected_b)
+    assert graphs.stats() == {"captured_rows": list(range(1, 8)), "replays": len(paths)}
+    # A second stream must not overwrite the first stream's live graph inputs.
+    with torch.cuda.stream(torch.cuda.Stream()):
+        assert not graphs.try_replay(caches, slots, src, dst, (1, max(path)))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="NVIDIA CUDA graph replay",
+)
+def test_kv_commit_graph_refuses_stale_bindings_or_unsupported_rows_before_writing():
+    cache = _commit_cache("cuda")
+    before = cache.clone()
+    caches = {"a": cache, "alias": cache.detach()}
+    graphs = TreeKVCommitGraphs.capture(caches, 7, 12, torch.cuda.Stream())
+    assert graphs is not None
+    live = torch.arange(12, device="cuda")
+    slots = dict.fromkeys(caches, live)
+    for n in (0, 8):
+        rows = live[:n]
+        assert not graphs.try_replay(caches, slots, rows, rows, (0, n - 1))
+    src, dst = live[1:4], live[:3]
+    bounds = (0, 3)
+    assert not graphs.try_replay(
+        caches, {**slots, "alias": live.flip((0,))}, src, dst, bounds
+    )
+    assert not graphs.try_replay(
+        caches, dict.fromkeys(caches, live[:2]), src, dst, bounds
+    )
+    # Different strides with the same pointer, and new storage with the same shape.
+    for replacement in (cache.as_strided(cache.shape, (24, 12, 3, 1)), cache.clone()):
+        assert not graphs.try_replay(
+            {**caches, "a": replacement}, slots, src, dst, bounds
+        )
+    cache.set_(before.clone())  # same Tensor object, different data pointer
+    assert not graphs.try_replay(caches, slots, src, dst, bounds)
+    assert torch.equal(cache, before) and torch.equal(caches["alias"], before)
+    commit_kv_eager(caches, slots, src, dst)  # new and old storage now both move
+    assert not torch.equal(caches["alias"], before)
+    assert torch.equal(cache, caches["alias"])
+    assert graphs.stats()["replays"] == 0

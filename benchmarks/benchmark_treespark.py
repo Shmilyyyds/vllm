@@ -224,6 +224,8 @@ def engine_options(args, max_model_len: int) -> dict:
                 "calibration_a": 0.6684,
                 "calibration_b": -0.4587,
             }
+        if "treespark" in spec and args.commit_kv_cudagraph:
+            spec["treespark"]["commit_kv_cudagraph"] = True
         options["speculative_config"] = spec
     if args.profile:
         profiler = {"profiler": args.profile}
@@ -548,6 +550,11 @@ def main() -> int:
             "graphs. Native baselines retain their original settings. Use a "
             "separate output directory for each execution."
         ),
+    )
+    parser.add_argument(
+        "--commit-kv-cudagraph", action="store_true",
+        help="Opt in to TreeSpark KV commit graphs (single-request synchronous full); "
+             "does not change DSpark or the target/draft forward graphs",
     )
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument(

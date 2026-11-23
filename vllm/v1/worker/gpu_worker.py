@@ -1252,6 +1252,11 @@ class Worker(WorkerBase):
             "draft_compiled_submodule": (
                 has_compiled_submodule(draft_model) if draft_model is not None else None
             ),
+            "treespark_commit_kv": (
+                runner.tree_kv_commit_graphs.stats()
+                if runner.tree_kv_commit_graphs
+                else None
+            ),
             "target_attention_backends": backends(False),
             "draft_attention_backends": backends(True),
             "attention_builders": [

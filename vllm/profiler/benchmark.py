@@ -34,6 +34,14 @@ def profile_range(name: str) -> AbstractContextManager:
     return nullcontext()
 
 
+def commit_path_range(src: list[int], dst: list[int]) -> AbstractContextManager:
+    if _KIND not in ("torch", "cuda"):
+        return nullcontext()
+    # These are the verifier's CPU lists. Never read a GPU tensor to tag a trace.
+    path = "identity" if src == dst else "move"
+    return profile_range(f"treespark.commit.rows.{len(src)}.{path}")
+
+
 def profiled(name: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     def decorate(function: Callable[_P, _R]) -> Callable[_P, _R]:
         if _KIND not in ("torch", "cuda"):

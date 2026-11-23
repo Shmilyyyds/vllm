@@ -1094,6 +1094,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     # Dropping the manager releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
     runner.tree_attention_buffers = None
+    runner.tree_kv_commit_graphs = None
     # Release encoder graphs captured during profiling; the real
     # capture_model() re-captures them.
     if runner.model_state.supports_mm_inputs:

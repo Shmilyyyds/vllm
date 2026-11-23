@@ -450,6 +450,10 @@ class TreeSparkConfig:
     chain_min_batch_size: int | None = Field(default=None, ge=1)
     """At or above this load, generate a chain within the depth and node caps."""
 
+    commit_kv_cudagraph: bool = False
+    """Opt in to CUDA graph replay of accepted KV rows on a single-request
+    synchronous FULL TreeSpark runner; unsupported cases use the eager copy."""
+
     def __post_init__(self) -> None:
         for batch_size, temperature, theta in self.theta_ladder:
             if (

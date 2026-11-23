@@ -64,6 +64,7 @@ def test_treespark_benchmark_compile_short_context(vllm_runner, monkeypatch):
         generic_attention=False,
         draft_sample_method=None,
         draft_topk=None,
+        commit_kv_cudagraph=False,
         profile=None,
     )
     prompts = ["The first five positive even numbers are"]
@@ -614,3 +615,49 @@ def test_treespark_sampling_masks_follow_accepted_path(
         name_1=f"TreeSpark {execution} with sampling masks",
         always_check_logprobs=True,
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Requires CUDA FlexAttention"
+)
+def test_treespark_kv_commit_graph_matches_same_full_tree(vllm_runner, monkeypatch):
+    """Only switch commit; fallback-only runs must not count as validation."""
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    args = argparse.Namespace(
+        target="Qwen/Qwen3-4B",
+        draft="deepseek-ai/dspark_qwen3_4b_block7",
+        batch_size=1,
+        worker="adapt0.05",
+        execution="full",
+        async_scheduling=False,
+        generic_attention=False,
+        draft_sample_method=None,
+        draft_topk=None,
+        profile=None,
+    )
+    bench = Path(__file__).resolve().parents[6] / "benchmarks/benchmark_treespark.py"
+    engine_options = runpy.run_path(str(bench))["engine_options"]
+    outputs = []
+    for enabled in (False, True):
+        args.commit_kv_cudagraph = enabled
+        opts = engine_options(args, max_model_len=384)
+        with vllm_runner(opts.pop("model"), **opts) as runner:
+            # Reuse the same request slot for two different prompts.
+            outputs.append(
+                [
+                    runner.generate_greedy([prompt], 32)[0][0]
+                    for prompt in (
+                        "The first five positive even numbers are",
+                        "Count from 1 to 30:",
+                    )
+                ]
+            )
+            (state,) = runner.get_llm().collective_rpc(
+                "get_model_runner_execution_state"
+            )
+            commit = state["treespark_commit_kv"]
+            if enabled:
+                assert commit is not None and commit["replays"] > 0
+            else:
+                assert commit is None
+    assert outputs[0] == outputs[1]
