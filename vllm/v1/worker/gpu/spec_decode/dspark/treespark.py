@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.profiler.benchmark import commit_path_range, profiled
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
@@ -21,6 +24,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.dspark.greedy_tree import GreedyTreeExpansion
 from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
     TreeKVCommitGraphs,
+    commit_hidden_rows,
     commit_kv_eager,
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -86,15 +90,75 @@ class TreeSparkDraftLogits:
 @dataclass
 class TreeSparkBatch:
     trees: dict[int, DraftTree]
-    # Query offset of the anchor within each request, or -1 for ordinary rows.
-    anchor_offsets: torch.Tensor
-    visibility: torch.Tensor
-    positions: torch.Tensor
-    logit_depths: torch.Tensor
-    draft_path_rows: torch.Tensor
-    valid_node_counts: dict[int, int] = field(default_factory=dict)
+    # Per request: (first query row, absolute anchor or -1, reserved, valid).
+    req_meta: list[tuple[int, int, int, int]]
+    base_positions: torch.Tensor
+    cu_logits: list[int]
+    num_logits: int
+    max_depth: int
+    width: int
     accepted_src: list[int] = field(default_factory=list)
     accepted_dst: list[int] = field(default_factory=list)
+
+    @cached_property
+    def valid_node_counts(self) -> dict[int, int]:
+        return {
+            i: count
+            for i, (_, _, reserved, count) in enumerate(self.req_meta)
+            if reserved
+        }
+
+    # The runner stages attention directly into its graph buffers. These views
+    # are materialized only by callers without those buffers (e.g. CPU).
+    @cached_property
+    def anchor_offsets(self) -> torch.Tensor:
+        offsets = [
+            anchor - begin if reserved else -1
+            for begin, anchor, reserved, _ in self.req_meta
+        ]
+        return torch.tensor(offsets, device=self.base_positions.device)
+
+    @cached_property
+    def visibility(self) -> torch.Tensor:
+        masks = np.zeros((len(self.req_meta), self.width, self.width), dtype=bool)
+        for i, (_, _, reserved, count) in enumerate(self.req_meta):
+            if reserved:
+                masks[i, : reserved + 1, 0] = True
+            if count:
+                masks[i, : count + 1, : count + 1] = self.trees[i].attention_mask(count)
+        return torch.from_numpy(masks).to(self.base_positions.device)
+
+    @cached_property
+    def positions(self) -> torch.Tensor:
+        result = self.base_positions.clone()
+        for i, (_, anchor, reserved, count) in enumerate(self.req_meta):
+            if reserved:
+                result[anchor + 1 : anchor + reserved + 1] = self.base_positions[anchor]
+            if count:
+                result[anchor + 1 : anchor + count + 1] += result.new_tensor(
+                    self.trees[i].depths[:count]
+                )
+        return result
+
+    @cached_property
+    def logit_depths(self) -> torch.Tensor:
+        depths = np.zeros(self.num_logits, dtype=np.int32)
+        for req, tree in self.trees.items():
+            count = self.valid_node_counts[req]
+            start = self.cu_logits[req] + 1
+            depths[start : start + count] = tree.depths[:count]
+        return async_tensor_h2d(depths, device=self.base_positions.device)
+
+    @cached_property
+    def draft_path_rows(self) -> torch.Tensor:
+        paths = np.zeros((self.num_logits, self.max_depth), dtype=np.int64)
+        for req, tree in self.trees.items():
+            start = self.cu_logits[req]
+            for j in range(self.valid_node_counts[req]):
+                row = start + j + 1
+                paths[row] = paths[start + tree.parents[j]]
+                paths[row, tree.depths[j] - 1] = row
+        return async_tensor_h2d(paths, device=self.base_positions.device)
 
     @classmethod
     def prepare(
@@ -110,18 +174,17 @@ class TreeSparkBatch:
         width = max(reserved_counts, default=0) + 1
         if width == 1:
             return None
-        masks = torch.zeros((batch.num_reqs, width, width), dtype=torch.bool)
-        offsets = [-1] * batch.num_reqs
         trees = {}
-        valid_node_counts = {}
-        positions = batch.positions.clone()
+        req_meta = []
+        begins = batch.query_start_loc_np[: batch.num_reqs + 1].tolist()
+        cu_logits = batch.cu_num_logits_np[: batch.num_reqs + 1].tolist()
         num_logits = len(batch.logits_indices)
-        depths = torch.zeros(num_logits, dtype=torch.int32)
-        paths = torch.zeros((num_logits, max_depth), dtype=torch.int64)
         for i, (req_id, reserved) in enumerate(
             zip(batch.req_ids, reserved_counts, strict=True)
         ):
+            begin, end = begins[i : i + 2]
             if not reserved:
+                req_meta.append((begin, -1, 0, 0))
                 continue
             tokens = scheduled[req_id]
             tree = proposals.get(req_id)
@@ -131,42 +194,21 @@ class TreeSparkBatch:
                     "Scheduled TreeSpark nodes do not match the proposal"
                 )
             count = min(reserved, len(tree.tokens)) if tree is not None else 0
-            valid_node_counts[i] = count
-            begin, end = map(int, batch.query_start_loc_np[i : i + 2])
             anchor = end - reserved - 1
-            if anchor < begin:
+            if not 0 <= begin <= anchor < end <= batch.num_tokens:
                 raise RuntimeError("TreeSpark reserved nodes have no anchor row")
-            start, logit_end = map(int, batch.cu_num_logits_np[i : i + 2])
-            if logit_end - start != reserved + 1:
+            start, logit_end = cu_logits[i : i + 2]
+            if (
+                not 0 <= start < logit_end <= num_logits
+                or logit_end - start != reserved + 1
+            ):
                 raise RuntimeError("TreeSpark logits do not match reserved nodes")
-            offsets[i] = anchor - begin
-            # Unused slots must not inherit stale depths or see sibling KV.
-            positions[anchor + 1 : end] = positions[anchor]
-            masks[i, : reserved + 1, 0] = True
             if count:
                 assert tree is not None
-                positions[anchor + 1 : anchor + count + 1] += torch.tensor(
-                    tree.depths[:count], device=positions.device
-                )
-                visibility = tree.attention_mask(count)
-                masks[i, : count + 1, : count + 1] = torch.tensor(visibility)
-                depths[start + 1 : start + count + 1] = torch.tensor(
-                    tree.depths[:count]
-                )
-                for node in range(1, count + 1):
-                    path_rows = [
-                        start + j for j in range(1, node + 1) if visibility[node][j]
-                    ]
-                    paths[start + node, : len(path_rows)] = torch.tensor(path_rows)
                 trees[i] = tree
+            req_meta.append((begin, anchor, reserved, count))
         return cls(
-            trees=trees,
-            anchor_offsets=torch.tensor(offsets, device=positions.device),
-            visibility=masks.to(positions.device),
-            positions=positions,
-            logit_depths=depths.to(positions.device),
-            draft_path_rows=paths.to(positions.device),
-            valid_node_counts=valid_node_counts,
+            trees, req_meta, batch.positions, cu_logits, num_logits, max_depth, width
         )
 
     @profiled("treespark.verify_batch")
@@ -178,82 +220,122 @@ class TreeSparkBatch:
         max_depth: int,
     ) -> SamplerOutput:
         states = sampler.sampling_states
-        logits_pos = self.positions[batch.logits_indices]
-        logits_inputs = batch.input_ids[batch.logits_indices]
-        processed = sampler.apply_sampling_params(
-            logits,
-            batch.expanded_idx_mapping,
-            batch.idx_mapping,
-            batch.idx_mapping_np,
-            logits_pos,
-            logits_inputs,
-            self.logit_depths,
-            batch.seq_lens_cpu_upper_bound.numpy(),
-            draft_path_rows=self.draft_path_rows,
+        processed = logits
+        if sampler.needs_logits_processing[batch.idx_mapping_np].any():
+            processed = sampler.apply_sampling_params(
+                logits,
+                batch.expanded_idx_mapping,
+                batch.idx_mapping,
+                batch.idx_mapping_np,
+                self.positions[batch.logits_indices],
+                batch.input_ids[batch.logits_indices],
+                self.logit_depths,
+                batch.seq_lens_cpu_upper_bound.numpy(),
+                draft_path_rows=self.draft_path_rows,
+            )
+        temps = states.temperature.np[batch.idx_mapping_np].tolist()
+        ordinary = [r for r in range(batch.num_reqs) if r not in self.trees]
+        root_samples = {}
+        if ordinary:
+            reqs = async_tensor_h2d(ordinary, device=logits.device, dtype=torch.long)
+            roots = batch.cu_num_logits[reqs].long()
+            # Gumbel noise is keyed by the original request slot and position,
+            # not the row in this compact batch.
+            pred = gumbel_sample(
+                processed[roots],
+                batch.idx_mapping[reqs],
+                states.temperature.gpu,
+                states.seeds.gpu,
+                self.positions[batch.logits_indices[roots]],
+                apply_temperature=False,
+                is_drafting=False,
+                use_fp64=sampler.use_fp64_gumbel,
+            )
+            root_samples = dict(zip(ordinary, pred.tolist(), strict=True))
+
+        def read_roots(values: torch.Tensor, reqs: list[int]) -> dict[int, int]:
+            roots = async_tensor_h2d(
+                [self.cu_logits[r] for r in reqs],
+                device=values.device,
+                dtype=torch.long,
+            )
+            return dict(
+                zip(reqs, values[batch.logits_indices[roots]].tolist(), strict=True)
+            )
+
+        stochastic = [r for r in self.trees if temps[r] > 0]
+        probabilistic = [
+            r
+            for r in stochastic
+            if self.trees[r].draft_sample_method == "probabilistic"
+        ]
+        root_positions = read_roots(self.positions, stochastic) if stochastic else {}
+        anchors = read_roots(batch.input_ids, probabilistic) if probabilistic else {}
+        greedy = (
+            processed.argmax(dim=-1).tolist()
+            if len(stochastic) < len(self.trees)
+            else None
         )
-        # Use the native target sampler for ordinary decode and prefill rows.
-        roots = batch.cu_num_logits[:-1].long()
-        root_samples = gumbel_sample(
-            processed[roots],
-            batch.idx_mapping,
-            states.temperature.gpu,
-            states.seeds.gpu,
-            logits_pos[roots],
-            apply_temperature=False,
-            is_drafting=False,
-            use_fp64=sampler.use_fp64_gumbel,
-        ).tolist()
-        root_positions = logits_pos[roots].tolist()
-        anchors = logits_inputs[roots].tolist()
         sampled = []
         lengths = []
+        dims = sampler.get_logprobs_dims(batch.idx_mapping_np)
+        need_selected = dims is not None or sampler.return_sampling_mask
         selected_rows = []
         selected_ids = []
         selected_row_offsets = [0]
         for req, slot in enumerate(batch.idx_mapping_np):
-            start, end = batch.cu_num_logits_np[req : req + 2].tolist()
+            start = self.cu_logits[req]
             tree = self.trees.get(req)
             path: list[int] = []
             if tree is None:
                 tokens = [root_samples[req]]
             else:
+                _, anchor_row, _, count = self.req_meta[req]
+                stop = start + count + 1
                 path, tokens = verify_tree(
                     tree,
-                    self.valid_node_counts[req],
-                    anchors[req],
-                    processed[start : start + self.valid_node_counts[req] + 1],
-                    float(states.temperature.np[slot]),
+                    count,
+                    anchors.get(req, 0),
+                    processed[start:stop],
+                    temps[req],
                     _generator(
                         logits.device,
                         int(states.seeds.np[slot]),
                         root_positions[req],
                         drafting=False,
-                    ),
+                    )
+                    if temps[req]
+                    else None,
+                    greedy_tokens=greedy[start:stop]
+                    if not temps[req] and greedy is not None
+                    else None,
                 )
-                query_end = int(batch.query_start_loc_np[req + 1])
-                anchor_row = query_end - (end - start)
                 self.accepted_src.extend(anchor_row + node for node in path)
                 self.accepted_dst.extend(
                     range(anchor_row + 1, anchor_row + 1 + len(path))
                 )
             lengths.append(len(tokens))
             sampled.append(tokens + [-1] * (max_depth + 1 - len(tokens)))
-            selected_rows.extend(start + row for row in [0, *path])
-            selected_ids.extend(tokens)
-            selected_row_offsets.append(len(selected_rows))
+            if need_selected:
+                selected_rows.append(start)
+                selected_rows.extend(start + row for row in path)
+                if dims is not None:
+                    selected_ids.extend(tokens)
+                selected_row_offsets.append(len(selected_rows))
 
-        sampled_tensor = torch.tensor(sampled, device=logits.device)
+        sampled_tensor = async_tensor_h2d(
+            sampled, device=logits.device, dtype=torch.long
+        )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            torch.tensor(lengths, dtype=torch.int32, device=logits.device),
+            async_tensor_h2d(lengths, dtype=torch.int32, device=logits.device),
             batch.seq_lens,
             batch.cu_num_logits,
             batch.idx_mapping,
             sampler.req_states.prefill_len.gpu,
         )
         logprobs = None
-        dims = sampler.get_logprobs_dims(batch.idx_mapping_np)
         rows = None
-        if dims is not None or sampler.return_sampling_mask:
+        if need_selected:
             rows = torch.tensor(selected_rows, dtype=torch.int64, device=logits.device)
         if dims is not None:
             num_logprobs, max_per_req_ids = dims
@@ -309,17 +391,23 @@ class TreeSparkBatch:
         slot_mappings: dict[str, torch.Tensor],
         kv_graphs: TreeKVCommitGraphs | None = None,
     ) -> None:
-        if not self.accepted_src:
+        if self.accepted_src == self.accepted_dst:
             return
-        src = torch.tensor(self.accepted_src, device=hidden_states.device)
-        dst = torch.tensor(self.accepted_dst, device=hidden_states.device)
-        # Indexing materializes all sources before any destinations are written.
-        for hidden in [hidden_states, *(aux_hidden_states or [])]:
-            hidden.index_copy_(0, dst, hidden.index_select(0, src))
-        with commit_path_range(self.accepted_src, self.accepted_dst):
+        # Accepted paths have distinct sources and distinct destinations, so an
+        # identity row cannot participate in any other move.
+        move_src, move_dst = [], []
+        for s, d in zip(self.accepted_src, self.accepted_dst, strict=True):
+            if s != d:
+                move_src.append(s)
+                move_dst.append(d)
+        src, dst = async_tensor_h2d(
+            [move_src, move_dst], device=hidden_states.device, dtype=torch.long
+        ).unbind()
+        commit_hidden_rows([hidden_states, *(aux_hidden_states or [])], src, dst)
+        with commit_path_range(move_src, move_dst):
             if kv_graphs is not None:
-                lo = min(min(self.accepted_src), min(self.accepted_dst))
-                hi = max(max(self.accepted_src), max(self.accepted_dst))
+                lo = min(min(move_src), min(move_dst))
+                hi = max(max(move_src), max(move_dst))
                 if kv_graphs.try_replay(caches, slot_mappings, src, dst, (lo, hi)):
                     return
             commit_kv_eager(caches, slot_mappings, src, dst)

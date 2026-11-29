@@ -3,14 +3,17 @@
 
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
 from vllm.config.speculative import TreeSparkConfig
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
 from vllm.v1.worker.gpu.spec_decode.dspark.greedy_tree import GreedyTreeExpansion
 from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
     TreeKVCommitGraphs,
+    _commit_kv_torch,
     commit_kv_eager,
 )
 from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
@@ -19,6 +22,13 @@ from vllm.v1.worker.gpu.spec_decode.dspark.tree import (
     expand_tree,
     verify_tree,
 )
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="requires NVIDIA CUDA",
+)
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+DEVICES = ["cpu", pytest.param("cuda", marks=requires_gpu)]
 
 
 @pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
@@ -80,25 +90,46 @@ def test_reduced_draft_logits_preserve_target_ids_and_missing_support():
         draft_logits_to_target(logits, 4)
 
 
-def _reserved_tree_input_batch(reserved: int):
-    import numpy as np
-
+def _tree_input_batch(reserved, query_lens, device="cpu", pad=0):
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
-    num_tokens = reserved + 1
-    buffers = InputBuffers(1, num_tokens, torch.device("cpu"))
-    batch = InputBatch.make_dummy(1, num_tokens, buffers, is_padding=False)
+    n, total = len(reserved), sum(query_lens)
+    buffers = InputBuffers(n, total + pad, torch.device(device))
+    batch = InputBatch.make_dummy(n, total, buffers, is_padding=False)
+    q = np.array([0, *np.cumsum(query_lens)], dtype=np.int32)
+    reserved = np.asarray(reserved, dtype=np.int32)
+    cu = np.array([0, *np.cumsum(reserved + 1)], dtype=np.int32)
+    indices = [
+        j for i, r in enumerate(reserved) for j in range(q[i + 1] - r - 1, q[i + 1])
+    ]
     return replace(
         batch,
-        expanded_idx_mapping=torch.zeros(num_tokens, dtype=torch.int64),
-        expanded_local_pos=torch.arange(num_tokens, dtype=torch.int32),
-        positions=torch.arange(100, 100 + num_tokens),
-        num_draft_tokens=reserved,
-        num_draft_tokens_per_req=np.array([reserved], dtype=np.int32),
-        logits_indices=torch.arange(num_tokens),
-        cu_num_logits=batch.query_start_loc.clone(),
-        cu_num_logits_np=batch.query_start_loc_np.copy(),
+        num_tokens_after_padding=total + pad,
+        num_scheduled_tokens=np.asarray(query_lens, dtype=np.int32),
+        query_start_loc=torch.from_numpy(q).to(device),
+        query_start_loc_np=q,
+        seq_lens=torch.tensor(query_lens, device=device, dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor(query_lens, dtype=torch.int32),
+        expanded_idx_mapping=torch.as_tensor(
+            np.repeat(batch.idx_mapping_np, reserved + 1), device=device
+        ),
+        expanded_local_pos=torch.tensor(
+            [j for r in reserved for j in range(r + 1)],
+            device=device,
+            dtype=torch.int32,
+        ),
+        input_ids=torch.arange(total + pad, device=device, dtype=torch.int32) % 8,
+        positions=torch.arange(100, 100 + total + pad, device=device),
+        num_draft_tokens=int(reserved.sum()),
+        num_draft_tokens_per_req=reserved,
+        logits_indices=torch.tensor(indices, device=device),
+        cu_num_logits=torch.from_numpy(cu).to(device),
+        cu_num_logits_np=cu,
     )
+
+
+def _reserved_tree_input_batch(reserved):
+    return _tree_input_batch([reserved], [reserved + 1])
 
 
 @pytest.mark.parametrize("reserved", [2, 4])
@@ -180,8 +211,6 @@ def test_tree_batch_checks_supplied_tokens_and_preserves_prefix_truncation(
 
 
 def test_tree_batch_mixed_requests_use_global_logit_rows_and_local_anchors():
-    import numpy as np
-
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
     from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
 
@@ -237,55 +266,79 @@ def test_tree_batch_mixed_requests_use_global_logit_rows_and_local_anchors():
     ]
 
 
-def test_tree_attention_buffers_replace_tree_data_without_replacing_storage():
+@pytest.mark.parametrize("device", DEVICES)
+def test_tree_attention_buffers_replace_tree_data_without_replacing_storage(device):
     from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
 
-    buffers = TreeAttentionBuffers(3, 3, torch.device("cpu"), max_num_tokens=8)
-    positions = torch.arange(6)
-    addresses = (
-        buffers.visibility.data_ptr(),
-        buffers.anchor_offsets.data_ptr(),
-        buffers.positions.data_ptr(),
+    buffers = TreeAttentionBuffers(4, 17, torch.device(device), max_num_tokens=1350)
+    addresses = tuple(
+        t.data_ptr()
+        for t in (buffers.visibility, buffers.anchor_offsets, buffers.positions)
     )
-    for num_reqs, width, offset, branched in (
-        (3, 4, 0, False),
-        (3, 4, 10, True),
-        (1, 2, 20, False),
-    ):
-        visibility = torch.ones(num_reqs, width, width, dtype=torch.bool).tril()
-        if branched:
-            # Keep the shape but replace the chain by two sibling branches.
-            visibility[:, 2, 1] = False
-            visibility[:, 3, 2] = False
-        offsets = torch.arange(num_reqs)
-        tree_positions = torch.arange(6) + offset
-        tree = TreeSparkBatch(
-            trees={},
-            anchor_offsets=offsets,
-            visibility=visibility,
-            positions=tree_positions,
-            logit_depths=torch.zeros(6, dtype=torch.int32),
-            draft_path_rows=torch.zeros(6, 3, dtype=torch.int64),
-        )
-        buffers.stage(tree, positions)
-        expected_visibility = torch.zeros(3, 4, 4, dtype=torch.bool)
-        expected_visibility[:num_reqs, :width, :width] = visibility
-        expected_offsets = torch.full((3,), -1, dtype=torch.int64)
-        expected_offsets[:num_reqs] = offsets
-        torch.testing.assert_close(buffers.visibility, expected_visibility)
-        torch.testing.assert_close(buffers.anchor_offsets, expected_offsets)
-        torch.testing.assert_close(buffers.positions[:6], tree_positions)
-        torch.testing.assert_close(positions, torch.arange(6))
-        assert addresses == (
-            buffers.visibility.data_ptr(),
-            buffers.anchor_offsets.data_ptr(),
-            buffers.positions.data_ptr(),
-        )
+    chain = DraftTree([1, 2, 3], [0, 1, 2], [1, 2, 3])
+    branch = DraftTree([1, 2, 3], [0, 0, 2], [1, 1, 2])
 
-    buffers.stage(None, positions)
-    assert not buffers.visibility.any()
-    assert (buffers.anchor_offsets == -1).all()
-    torch.testing.assert_close(buffers.positions[:6], positions)
+    def prepare(batch, proposals, reserved):
+        trees = {
+            k: t for k, t in zip(batch.req_ids, proposals, strict=True) if t is not None
+        }
+        sched = {k: [-1] * r for k, r in zip(batch.req_ids, reserved, strict=True)}
+        tree = TreeSparkBatch.prepare(batch, trees, sched, 3, async_scheduling=True)
+        assert tree is not None
+        return tree
+
+    snapshots = []
+    for reserved, queries, proposals, pad in (
+        ([3], [4], [chain], 4),
+        # Ordinary prefill, an unused reservation, and a missing tree.
+        ([0, 4, 2], [3, 7, 3], [None, branch, None], 5),
+        # Exercise multi-tile visibility and both the body and tail of long queries.
+        ([0, 12, 0], [800, 17, 55], [None, branch, None], 460),
+        ([1], [3], [chain], 3),
+    ):
+        batch = _tree_input_batch(reserved, queries, device, pad)
+        tree = prepare(batch, proposals, reserved)
+        ref = prepare(
+            _tree_input_batch(reserved, queries, "cpu", pad), proposals, reserved
+        )
+        base = batch.positions.clone()
+        buffers.stage(tree, batch.positions, batch.num_tokens)
+        n, w = len(queries), max(reserved) + 1
+        vis = torch.zeros(4, 18, 18, dtype=torch.bool)
+        vis[:n, :w, :w] = ref.visibility
+        offsets = torch.full((4,), -1)
+        offsets[:n] = ref.anchor_offsets
+        pos = ref.positions.clone()
+        pos[batch.num_tokens :] = 0
+        actual = tree.positions[: batch.num_tokens]
+        if device == "cuda" and torch.version.cuda is not None and HAS_TRITON:
+            assert actual.data_ptr() == buffers.positions.data_ptr()
+            assert {
+                "visibility",
+                "anchor_offsets",
+                "draft_path_rows",
+                "logit_depths",
+            }.isdisjoint(vars(tree))
+        snapshots.extend(
+            [
+                (buffers.visibility.clone(), vis),
+                (buffers.anchor_offsets.clone(), offsets),
+                (buffers.positions[: len(pos)].clone(), pos),
+                (actual.clone(), pos[: batch.num_tokens]),
+                (batch.positions.clone(), base),
+            ]
+        )
+    # Include a tree-free step after the mixed batch, without synchronizing first.
+    buffers.stage(None, batch.positions, batch.num_tokens)
+    assert not buffers.visibility.any() and (buffers.anchor_offsets == -1).all()
+    assert torch.equal(buffers.positions[: batch.num_tokens], base[: batch.num_tokens])
+    assert not buffers.positions[batch.num_tokens : len(base)].any()
+    for actual, expected in snapshots:
+        assert torch.equal(actual.cpu(), expected.cpu())
+    assert addresses == tuple(
+        t.data_ptr()
+        for t in (buffers.visibility, buffers.anchor_offsets, buffers.positions)
+    )
 
 
 def test_tree_attention_positions_clear_padding_without_changing_draft_positions():
@@ -339,7 +392,7 @@ def _tree_paths(tree):
     return set(paths[1:])
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize(
     "layout,topk,children,theta,beam",
     [
@@ -417,7 +470,7 @@ def test_greedy_expansion_matches_host_paths(
     assert trees[2] == DraftTree() and not published[2].any()
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", DEVICES)
 def test_greedy_expansion_gathered_ties_use_draft_vocab_order(device):
     vocab = 16
     config = TreeSparkConfig(max_nodes=1, max_children=1, theta=0)
@@ -495,6 +548,7 @@ def test_greedy_score_ties_and_near_unit_probability_keep_valid_prefixes():
     assert expansion.consume(2)[1] == [DraftTree(), DraftTree()]
 
 
+@requires_gpu
 def test_greedy_cuda_graph_refreshes_variable_trees_and_padded_requests():
     device = torch.device("cuda")
     config = TreeSparkConfig(
@@ -602,6 +656,7 @@ def test_draft_logits_discard_warmup_and_skipped_proposals():
     assert logits.consume(2) is None
 
 
+@requires_gpu
 def test_draft_logits_cuda_graph_replay_refreshes_output_after_consumption():
     """Different graph sizes write the same output storage on every replay."""
     from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkDraftLogits
@@ -649,8 +704,140 @@ def test_tree_verifies_a_noncontiguous_path():
     logits = torch.zeros(5, 6)
     logits[0, 2] = logits[2, 4] = logits[4, 5] = 1.0
     path, output = verify_tree(tree, 4, 0, logits, 0.0, torch.Generator())
+    assert verify_tree(
+        tree, 4, 0, logits, 0.0, None, greedy_tokens=logits.argmax(-1).tolist()
+    ) == (path, output)
     assert path == [2, 4]
     assert output == [2, 4, 5]
+
+
+@requires_cuda
+@pytest.mark.parametrize("mixed", [False, True])
+def test_verify_batch_matches_full_root_sampler_and_rowwise_tree_walk(mixed):
+    from vllm.config import VllmConfig
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import (
+        TreeSparkBatch,
+        _generator,
+    )
+    from vllm.v1.worker.gpu.states import RequestState
+
+    device = torch.device("cuda")
+    reserved = [3, 0, 2, 2] if mixed else [3]
+    batch = _tree_input_batch(reserved, [5, 3, 4, 3] if mixed else [5], device, pad=3)
+    n = batch.num_reqs
+    # The last request slot is allocated first. Compacting ordinary roots must
+    # preserve the actual slot's seed and the absolute query position.
+    states = RequestState(n, 256, 32, 2, 8, device)
+    for req_id in batch.req_ids:
+        states.add_request(req_id, 1, [0], 1, 16)
+    states.apply_staged_writes()
+    slots = [states.req_id_to_index[r] for r in batch.req_ids]
+    batch.idx_mapping_np = np.asarray(slots, dtype=np.int32)
+    batch.idx_mapping = torch.tensor(slots, device=device)
+    batch.expanded_idx_mapping = batch.idx_mapping[batch.expanded_idx_mapping]
+    sampler = Sampler(VllmConfig(), n, 8, device, states, num_speculative_tokens=2)
+    temps = [0.0, 0.75, 1.5, 1.0][:n]
+    for r, slot in enumerate(slots):
+        sampler.add_request(
+            slot,
+            SamplingParams(
+                temperature=temps[r],
+                seed=42 + r,
+                logit_bias={2: 5.0} if r == 0 and mixed else None,
+            ),
+        )
+    sampler.apply_staged_writes()
+    tree = DraftTree([1, 2, 3], [0, 0, 2], [1, 1, 2])
+    proposals = {batch.req_ids[0]: tree}
+    if mixed:
+        proposals[batch.req_ids[2]] = tree
+        anchor = int(batch.input_ids[batch.logits_indices[batch.cu_num_logits_np[3]]])
+
+        def conditional(depth, parent):
+            assert depth == 0 and parent == anchor
+            return torch.zeros(8, device=device)
+
+        proposals[batch.req_ids[3]] = DraftTree(
+            [1, 2], [0, 0], [1, 1], conditional, "probabilistic"
+        )
+    scheduled = {r: [-1] * k for r, k in zip(batch.req_ids, reserved)}
+    batch_tree = TreeSparkBatch.prepare(
+        batch, proposals, scheduled, 2, async_scheduling=True
+    )
+    assert batch_tree is not None
+    # Compute the pre-optimization reference using non-staged attention positions.
+    logits = torch.randn(
+        (len(batch.logits_indices), 8),
+        device=device,
+        generator=torch.Generator(device=device).manual_seed(19),
+    )
+    logits[0, 1] = 3.0
+    logits[0, 2] = 2.0 if mixed else 4.0
+    logits[2, 3] = 20.0
+    ref_tree = TreeSparkBatch.prepare(
+        batch, proposals, scheduled, 2, async_scheduling=True
+    )
+    assert ref_tree is not None
+    positions = ref_tree.positions[batch.logits_indices]
+    inputs = batch.input_ids[batch.logits_indices]
+    processed = logits
+    if mixed:
+        processed = sampler.apply_sampling_params(
+            logits,
+            batch.expanded_idx_mapping,
+            batch.idx_mapping,
+            batch.idx_mapping_np,
+            positions,
+            inputs,
+            ref_tree.logit_depths,
+            batch.seq_lens_cpu_upper_bound.numpy(),
+            draft_path_rows=ref_tree.draft_path_rows,
+        )
+    roots = batch.cu_num_logits[:-1].long()
+    ss = sampler.sampling_states
+    ordinary = gumbel_sample(
+        processed[roots],
+        batch.idx_mapping,
+        ss.temperature.gpu,
+        ss.seeds.gpu,
+        positions[roots],
+        apply_temperature=False,
+        is_drafting=False,
+        use_fp64=sampler.use_fp64_gumbel,
+    ).tolist()
+    expected, src, dst = [], [], []
+    for r in range(n):
+        start, stop = batch.cu_num_logits_np[r : r + 2].tolist()
+        path, tokens = [], [ordinary[r]]
+        if reserved[r]:
+            path, tokens = verify_tree(
+                proposals[batch.req_ids[r]],
+                reserved[r],
+                int(inputs[start]),
+                processed[start:stop],
+                temps[r],
+                _generator(device, 42 + r, int(positions[start]), drafting=False),
+            )
+        anchor_row = int(batch.query_start_loc_np[r + 1]) - reserved[r] - 1
+        src.extend(anchor_row + j for j in path)
+        dst.extend(range(anchor_row + 1, anchor_row + len(path) + 1))
+        expected.append(tokens + [-1] * (3 - len(tokens)))
+    buffers = TreeAttentionBuffers(n, max(reserved), device, len(batch.positions))
+    buffers.stage(batch_tree, batch.positions, batch.num_tokens)
+    out = batch_tree.verify(logits, batch, sampler, 2)
+    assert out.sampled_token_ids.tolist() == expected
+    lengths = [sum(token >= 0 for token in row) for row in expected]
+    assert out.num_sampled.tolist() == lengths
+    assert out.num_rejected.tolist() == [
+        1 + k - length for k, length in zip(reserved, lengths, strict=True)
+    ]
+    assert batch_tree.accepted_src == src and batch_tree.accepted_dst == dst
+    assert src[:2] != dst[:2]  # exercise a non-identity greedy commit
+    if not mixed:
+        assert {"logit_depths", "draft_path_rows"}.isdisjoint(vars(batch_tree))
 
 
 def test_stochastic_tree_replays_without_replacement_after_rejection():
@@ -825,16 +1012,16 @@ def _commit_cache(device):
     )
 
 
-def test_kv_commit_eager_snapshots_overlaps_and_moves_shared_storage_once():
-    cache = _commit_cache("cpu")
+@pytest.mark.parametrize("device", DEVICES)
+def test_kv_commit_eager_snapshots_overlaps_and_moves_shared_storage_once(device):
+    cache = _commit_cache(device)
     before = cache.clone()
-    slots = torch.tensor([12, 9, 2, 7, 0, 15])
+    slots = torch.tensor([12, 9, 2, 7, 0, 15], device=device)
     # Swap logical rows 1 and 2 (cross-page) and copy another branch to row 3.
-    # Copying row-by-row, or moving a second alias, would destroy the swap.
-    src, dst = torch.tensor([2, 1, 5]), torch.tensor([1, 2, 3])
-    commit_kv_eager(
-        {"a": cache, "alias": cache.detach()}, {"a": slots, "alias": slots}, src, dst
-    )
+    # An alias is neither moved twice nor required to have a separate slot map.
+    src = torch.tensor([2, 1, 5], device=device)
+    dst = torch.tensor([1, 2, 3], device=device)
+    commit_kv_eager({"a": cache, "alias": cache.detach()}, {"a": slots}, src, dst)
     expected = before.clone()
     for source, dest in [(2, 9), (9, 2), (15, 7)]:
         sb, so = divmod(source, 4)
@@ -843,10 +1030,78 @@ def test_kv_commit_eager_snapshots_overlaps_and_moves_shared_storage_once():
     assert torch.equal(cache, expected)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.cuda is None,
-    reason="NVIDIA CUDA graph replay",
-)
+@requires_cuda
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("path", [[2, 1, 5], [2, 3, 4], [1, 2, 3], [1, 2, 5]])
+def test_commit_hidden_and_kv_match_snapshot_and_replay_only_real_moves(path, graph):
+    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
+
+    device = torch.device("cuda")
+    batch = _tree_input_batch([5], [6], device)
+    tree = TreeSparkBatch.prepare(
+        batch, {}, {batch.req_ids[0]: [-1] * 5}, 3, async_scheduling=True
+    )
+    tree.accepted_src, tree.accepted_dst = path, [1, 2, 3]
+    src, dst = (torch.tensor(rows, device=device) for rows in (path, tree.accepted_dst))
+    # Include arbitrary bit patterns (signed zero, NaNs), not just numeric equality.
+    storage = (
+        (torch.arange(4 * 4 * 2 * 133, device=device) * 19)
+        .to(torch.int16)
+        .view(torch.bfloat16)
+    )
+    cache = storage.view(4, 4, 2, 133).transpose(1, 2)
+    caches = {"a": cache, "alias": cache.detach(), "b": cache.flip((0,))}
+    a = cache.clone()
+    ref = {"a": a, "alias": a.detach(), "b": caches["b"].clone()}
+    slots = dict.fromkeys(caches, torch.tensor([12, 9, 2, 7, 0, 15], device=device))
+    _commit_kv_torch(ref, slots, src, dst)
+    hidden = [
+        (torch.arange(6 * 522, device=device, dtype=torch.float32) + i).reshape(6, 522)[
+            :, ::2
+        ]
+        for i in range(3)
+    ]
+    expected = [h.index_copy(0, dst, h.index_select(0, src)) for h in hidden]
+    # Limit the captured bucket to the *filtered* length: replaying the original
+    # three rows would miss the graph in the partial-identity case.
+    moves = sum(a != b for a, b in zip(path, tree.accepted_dst))
+    graphs = (
+        TreeKVCommitGraphs.capture(caches, max(1, moves), 6, torch.cuda.Stream())
+        if graph
+        else None
+    )
+    tree.commit(hidden[0], hidden[1:], caches, slots, graphs)
+    assert all(
+        torch.equal(t.view(torch.int16), ref[name].view(torch.int16))
+        for name, t in caches.items()
+    )
+    assert all(torch.equal(x, y) for x, y in zip(hidden, expected))
+    if graph:
+        assert graphs is not None and graphs.stats()["replays"] == int(moves > 0)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("case", ["nonuniform", "separate_slots", "long_path"])
+def test_kv_commit_incompatible_layout_or_slots_match_torch(device, case):
+    cache = torch.arange(8 * 4 * 2 * 7, dtype=torch.float32, device=device).reshape(
+        8, 2, 4, 7
+    )
+    other = cache.clone() if case != "nonuniform" else cache[:, :1].to(torch.float16)
+    caches = {"a": cache, "b": other}
+    expected = {key: t.clone() for key, t in caches.items()}
+    slots = torch.arange(32, device=device)
+    mappings = {
+        "a": slots,
+        "b": slots.flip((0,)) if case == "separate_slots" else slots,
+    }
+    dst = torch.arange(17 if case == "long_path" else 3, device=device)
+    src = dst.roll(1)
+    _commit_kv_torch(expected, mappings, src, dst)
+    commit_kv_eager(caches, mappings, src, dst)
+    assert all(torch.equal(t, expected[key]) for key, t in caches.items())
+
+
+@requires_cuda
 def test_kv_commit_graph_refreshes_paths_and_slots_and_preserves_other_rows():
     cache = _commit_cache("cuda")
     other = cache.flip((0,))
@@ -866,7 +1121,7 @@ def test_kv_commit_graph_refreshes_paths_and_slots_and_preserves_other_rows():
         dst = torch.arange(1, len(path) + 1, device="cuda")
         live = (torch.arange(12, device="cuda") * 5 + i) % 16
         slots = dict.fromkeys(caches, live[: max(path) + 1])
-        commit_kv_eager(reference, slots, src, dst)
+        _commit_kv_torch(reference, slots, src, dst)
         assert graphs.try_replay(caches, slots, src, dst, (1, max(path)))
         snapshots.append((cache.clone(), a.clone(), other.clone(), b.clone()))
     for actual_a, expected_a, actual_b, expected_b in snapshots:
@@ -877,10 +1132,7 @@ def test_kv_commit_graph_refreshes_paths_and_slots_and_preserves_other_rows():
         assert not graphs.try_replay(caches, slots, src, dst, (1, max(path)))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.cuda is None,
-    reason="NVIDIA CUDA graph replay",
-)
+@requires_cuda
 def test_kv_commit_graph_refuses_stale_bindings_or_unsupported_rows_before_writing():
     cache = _commit_cache("cuda")
     before = cache.clone()

@@ -75,12 +75,15 @@ For a single GPU, a synchronous runner configured with `max_num_seqs=1`, full
 CUDA graphs and one target FlexAttention KV group, `treespark.commit_kv_cudagraph`
 can opt in to a **separate** accepted-path KV copy graph. In the offline benchmark,
 use `--execution full --batch-size 1 --commit-kv-cudagraph`. The default is off.
-There is one recording per accepted length (up to 7 or the configured depth/node
-cap, whichever is smaller). Each replay uses the current source, destination
-and slot mapping. It does not skip identity paths, change hidden-state moves,
-or change drafting, verification, publishing or native DSpark. Unsupported
-sizes, bindings or configurations keep the original eager copy; recording uses
-extra startup time and GPU memory. `get_model_runner_execution_state` reports
+Identity rows are skipped, regardless of this switch. With compatible NVIDIA
+CUDA tensors, up to 16 moved rows use a single cross-layer KV kernel and a
+separate batched hidden-state kernel. Each snapshots its sources before writing;
+other layouts use the PyTorch reference operations. The KV graph is recorded
+per **moved** length (up to 7 or the configured depth/node cap, whichever is
+smaller) and uses the current rows and slot mapping. Unsupported sizes or
+bindings fall back to eager commit. A pure chain should have zero KV replays.
+Graph recording still costs extra startup time and GPU memory.
+`get_model_runner_execution_state` reports
 `treespark_commit_kv` (`null` or captured lengths and a cumulative replay count).
 For an output, trace and throughput comparison, see
 [the KV commit A/B walkthrough](treespark_profiling.zh-CN.md#8-kv-commit-ab).

@@ -156,7 +156,9 @@ def verify_tree(
     anchor: int,
     target_logits: torch.Tensor,
     temperature: float,
-    generator: torch.Generator,
+    generator: torch.Generator | None,
+    *,
+    greedy_tokens: list[int] | None = None,
 ) -> tuple[list[int], list[int]]:
     """Verify processed target logits; return node rows and tokens with bonus."""
     children: list[list[int]] = [[] for _ in range(count + 1)]
@@ -169,7 +171,11 @@ def verify_tree(
         kids = children[row]
         if not temperature or tree.draft_sample_method == "greedy":
             if not temperature:
-                token = int(target_logits[row].argmax())
+                token = (
+                    greedy_tokens[row]
+                    if greedy_tokens is not None
+                    else int(target_logits[row].argmax())
+                )
             else:
                 # Greedy siblings have successive one-hot proposal laws.
                 # Sampling p once and matching any child is exactly their
