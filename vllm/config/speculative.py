@@ -454,6 +454,12 @@ class TreeSparkConfig:
     """Opt in to CUDA graph replay of accepted KV rows on a single-request
     synchronous FULL TreeSpark runner; unsupported cases use the eager copy."""
 
+    gpu_tree_expand: bool = True
+    """Build greedy proposals on device, inside the draft graph when enabled.
+    False restores host best-first expansion; probabilistic drafts always use it."""
+    beam_width: int = Field(default=8, ge=1, le=64)
+    """Maximum number of parents expanded per depth by the greedy device path."""
+
     def __post_init__(self) -> None:
         for batch_size, temperature, theta in self.theta_ladder:
             if (

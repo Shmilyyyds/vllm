@@ -6,7 +6,9 @@ from dataclasses import replace
 import pytest
 import torch
 
+from vllm.config.speculative import TreeSparkConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
+from vllm.v1.worker.gpu.spec_decode.dspark.greedy_tree import GreedyTreeExpansion
 from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
     TreeKVCommitGraphs,
     commit_kv_eager,
@@ -295,6 +297,270 @@ def test_tree_attention_positions_clear_padding_without_changing_draft_positions
         buffers.positions, torch.tensor([0, 1, 2, 0, 0, 0, 0, 0])
     )
     torch.testing.assert_close(positions, torch.arange(8))
+
+
+class _TransitionHead(torch.nn.Module):
+    """Small parent-dependent head with both DSpark projection interfaces."""
+
+    def __init__(self, target_vocab, draft_vocab, mapping=None):
+        super().__init__()
+        rng = torch.Generator().manual_seed(917)
+        self.markov_embed = torch.nn.Embedding.from_pretrained(
+            torch.randn(target_vocab, 3, generator=rng)
+        )
+        self.register_buffer("weight", torch.randn(3, draft_vocab, generator=rng))
+        self.register_buffer("draft_id_to_target_id", mapping)
+
+    def markov_bias(self, embed):
+        return embed @ self.weight
+
+    def apply_output_logit_transform(self, logits):
+        return logits * 0.8
+
+    def apply_markov_bias_gathered(self, embed, out, values, indices):
+        return out.scatter_(
+            1, indices, values + self.markov_bias(embed).gather(1, indices)
+        )
+
+    def map_draft_to_target(self, ids):
+        return self.draft_id_to_target_id[ids]
+
+
+def _tree_paths(tree):
+    paths = [()]
+    for i, (token, parent, depth) in enumerate(
+        zip(tree.tokens, tree.parents, tree.depths, strict=True)
+    ):
+        assert 0 <= parent <= i
+        path = (*paths[parent], token)
+        assert len(path) == depth
+        paths.append(path)
+    assert len(set(paths)) == len(paths)
+    return set(paths[1:])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "layout,topk,children,theta,beam",
+    [
+        ("full", None, 1, 0.0, 8),
+        ("full", None, 1, 0.2, 8),
+        ("full", None, 8, 0.0, 16),
+        ("full", None, 8, 0.05, 8),
+        ("padded", None, 8, 0.05, 16),
+        ("padded", 3, 8, 0.0, 16),
+        ("reduced", None, 8, 0.05, 16),
+        ("reduced", 3, 8, 0.0, 16),
+    ],
+)
+def test_greedy_expansion_matches_host_paths(
+    device, layout, topk, children, theta, beam
+):
+    config = TreeSparkConfig(
+        max_nodes=16, max_children=children, theta=theta, beam_width=beam
+    )
+    vocab = 19
+    mapping = torch.tensor([14, 1, 17, 4, 9]) if layout == "reduced" else None
+    physical = {"full": vocab, "padded": vocab + 3, "reduced": 5}[layout]
+    head = _TransitionHead(vocab, physical, mapping)
+    rng = torch.Generator().manual_seed(123)
+    depth = 7
+    base = torch.randn(3, depth, physical, generator=rng) * 2
+    base[..., vocab:] = 1000  # Padding would win even candidate preselection.
+    anchors = torch.tensor([0, 7, 1])
+    expansion = GreedyTreeExpansion(config, 3, depth, vocab, topk, torch.device(device))
+    expansion.stage_policy(
+        3,
+        torch.arange(3, device=device),
+        torch.tensor([2, 1, 0], device=device),
+        torch.zeros(3, device=device),
+        dummy_run=False,
+    )
+    expansion.expand(
+        _TransitionHead(vocab, physical, mapping).to(device),
+        base.to(device),
+        anchors.to(device),
+    )
+    expansion.num_valid_reqs = 3
+    published, trees = expansion.consume(3)
+    for i in range(2):
+
+        def conditional(d, token, row=base[i]):
+            bias = head.markov_bias(head.markov_embed(torch.tensor(token)))
+            logits = row[d] + bias
+            if topk is None:
+                logits = head.apply_output_logit_transform(logits)
+            else:
+                support = row[d, :vocab].topk(topk).indices
+                logits = torch.full_like(logits, -torch.inf).scatter_(
+                    0, support, logits[support]
+                )
+            return draft_logits_to_target(logits, vocab, mapping)
+
+        reference = expand_tree(
+            int(anchors[i]),
+            conditional,
+            0.0,
+            theta,
+            depth,
+            config.max_nodes,
+            children,
+            config.calibration_a,
+            config.calibration_b,
+            rng,
+        )
+        assert _tree_paths(trees[i]) == _tree_paths(reference)
+        count = len(trees[i].tokens)
+        assert published[i].tolist() == trees[i].tokens + [0] * (
+            config.max_nodes - count
+        )
+    assert trees[2] == DraftTree() and not published[2].any()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_greedy_expansion_gathered_ties_use_draft_vocab_order(device):
+    vocab = 16
+    config = TreeSparkConfig(max_nodes=1, max_children=1, theta=0)
+    head = _TransitionHead(vocab, vocab).to(device)
+    head.weight.zero_()
+    base = torch.full((1, 1, vocab), -torch.inf, device=device)
+    base[0, 0, [2, 3, 4, 7, 12, 15]] = 0
+    expansion = GreedyTreeExpansion(config, 1, 1, vocab, 6, torch.device(device))
+    expansion.expand(head, base, torch.tensor([0], device=device))
+    expansion.num_valid_reqs = 1
+    _, (tree,) = expansion.consume(1)
+    # The heap runs topk on this conditional in vocabulary order. Running it
+    # again on the six compacted columns can pick a different tied token.
+    assert tree.tokens == base[0, 0].log_softmax(-1).topk(1).indices.tolist()
+
+
+def test_greedy_expansion_narrow_beam_limits_parents_not_siblings():
+    config = TreeSparkConfig(max_nodes=6, max_children=2, beam_width=1, theta=0)
+    expansion = GreedyTreeExpansion(config, 1, 2, 2, None, torch.device("cpu"))
+    head = _TransitionHead(2, 2)
+    head.weight.zero_()
+    expansion.expand(head, torch.tensor([[[2.0, 0.0], [2.0, 0.0]]]), torch.tensor([0]))
+    expansion.num_valid_reqs = 1
+    _, (tree,) = expansion.consume(1)
+    # Both root children are proposals, but only token 0 gets to be a parent.
+    assert _tree_paths(tree) == {(0,), (1,), (0, 0), (0, 1)}
+
+
+def test_greedy_policy_matches_first_hit_chain_override_and_dummy_padding():
+    import math
+
+    config = TreeSparkConfig(
+        theta=0.03, theta_ladder=[(2, 0.1, 0.2), (2, 0.5, 0.7)], chain_min_batch_size=3
+    )
+    expansion = GreedyTreeExpansion(config, 4, 7, 19, None, torch.device("cpu"))
+    slots, temps = torch.tensor([2, 0, 1]), torch.tensor([0.8, 0.1, 0.0])
+    for sampled in ([0, 0, 0], [2, 0, 1], [1, 1, 1], [1, 0, 1]):
+        expansion.stage_policy(3, slots, torch.tensor(sampled), temps, dummy_run=False)
+        assert expansion.active.tolist() == [*(s > 0 for s in sampled), False]
+        for row, slot in enumerate(slots):
+            k, theta = config.policy(sum(s > 0 for s in sampled), float(temps[slot]))
+            assert expansion.child_limit[row] == k
+            assert expansion.log_cutoff[row] == (
+                math.log(theta) if theta else -math.inf
+            )
+    empty = torch.empty(0)
+    expansion.stage_policy(1, empty, empty, empty, dummy_run=True)
+    assert expansion.active.tolist() == [True, False, False, False]
+    assert expansion.log_cutoff[0].isneginf() and expansion.child_limit[0] == 8
+
+
+def test_greedy_score_ties_and_near_unit_probability_keep_valid_prefixes():
+    head = _TransitionHead(4, 4)
+    anchors = torch.tensor([-1, 100])  # Profiling/padding inputs must be safe.
+    base = torch.zeros(2, 4, 4)
+    config = TreeSparkConfig(max_nodes=7, max_children=2, theta=0, calibration_b=1000)
+    expansion = GreedyTreeExpansion(config, 2, 4, 4, None, torch.device("cpu"))
+    expansion.expand(head, base, anchors)
+    expansion.num_valid_reqs = 2
+    _, trees = expansion.consume(2)
+    for tree in trees:
+        assert len(_tree_paths(tree)) == 7
+        assert tree.depths == [1, 1, 2, 2, 2, 2, 3]
+
+    # With a point mass the reference clamps p to 1 - 1e-9 in double.
+    # Float32 would round the clamp to 1 and incorrectly pass theta=1.
+    config = TreeSparkConfig(theta=1, calibration_a=1, calibration_b=0)
+    expansion = GreedyTreeExpansion(config, 2, 4, 4, None, torch.device("cpu"))
+    expansion.stage_policy(
+        2, torch.arange(2), torch.ones(2), torch.zeros(2), dummy_run=False
+    )
+    base[..., 1:] = -torch.inf
+    expansion.expand(head, base, anchors)
+    expansion.num_valid_reqs = 2
+    assert expansion.consume(2)[1] == [DraftTree(), DraftTree()]
+
+
+def test_greedy_cuda_graph_refreshes_variable_trees_and_padded_requests():
+    device = torch.device("cuda")
+    config = TreeSparkConfig(
+        max_nodes=15,
+        max_children=4,
+        theta=1,
+        calibration_a=1,
+        calibration_b=0,
+        theta_ladder=[(2, 0, 0), (2, 0.5, 0.12)],
+        chain_min_batch_size=2,
+    )
+    head = _TransitionHead(4, 4).to(device)
+    head.weight.mul_(0.025)  # At theta=0.12 only the four root edges survive.
+    graph_out, eager = [
+        GreedyTreeExpansion(config, 2, 4, 4, None, device) for _ in range(2)
+    ]
+    base = torch.zeros(2, 4, 4, device=device)
+    anchors = torch.zeros(2, device=device, dtype=torch.long)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph_out.expand(head, base, anchors)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out.expand(head, base, anchors)
+    assert graph_out.consume(2)[1] == [
+        DraftTree(),
+        DraftTree(),
+    ]  # Warmup isn't a proposal.
+    ptr = graph_out.packed.data_ptr()
+    for i, (temp, sampled, lengths) in enumerate(
+        [
+            (1.0, [1, 1], [4, 4]),  # Load forces a chain despite theta=1.
+            (0.5, [2], [4]),
+            (1.0, [1], [0]),
+            (0.0, [0, 2], [0, 15]),
+            (0.0, [1], [15]),
+        ]
+    ):
+        n = len(sampled)
+        anchors.copy_(torch.tensor([i % 4, (i + 1) % 4], device=device))
+        base.zero_()[..., i % 4] = 0.1
+        for output in (graph_out, eager):
+            output.stage_policy(
+                n,
+                torch.arange(n, device=device),
+                torch.tensor(sampled, device=device),
+                torch.full((2,), temp, device=device),
+                dummy_run=False,
+            )
+        graph.replay()
+        eager.expand(head, base, anchors)
+        torch.testing.assert_close(graph_out.packed, eager.packed)
+        assert graph_out.packed.data_ptr() == ptr
+        assert graph_out.counts.flatten().tolist() == lengths + [0] * (2 - n)
+        graph_out.num_valid_reqs = n
+        tokens, trees = graph_out.consume(n)
+        assert [len(_tree_paths(tree)) for tree in trees] == lengths
+        if all(sampled) and n == 2:
+            assert all(tree.parents == [0, 1, 2, 3] for tree in trees)
+        for row, count in zip(tokens, lengths, strict=True):
+            assert not row[count:].any()
+        # A skipped proposal must not republish the previous graph output.
+        empty, trees = graph_out.consume(n)
+        assert not empty.any() and trees == [DraftTree() for _ in range(n)]
 
 
 def test_draft_logits_keep_storage_and_limit_consumption_to_the_current_batch():

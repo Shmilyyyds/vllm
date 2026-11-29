@@ -39,6 +39,14 @@ draft. When no row matches, TreeSpark uses the configured `theta`. Set
 batch size upward. Tune the ladder and the optional `calibration_a` and
 `calibration_b` for the checkpoint and workload.
 
+Greedy drafts use `treespark.gpu_tree_expand=true` by default. Parents at
+one depth share a batched Markov projection. `treespark.beam_width` (default
+`8`, range `1`–`64`) caps how many parents are expanded at the next depth;
+`max_children` still limits the siblings at each parent. A narrower beam can
+change the proposed paths and acceptance rate, not the target verification
+rule. Set `gpu_tree_expand=false` for the original host best-first search.
+Probabilistic drafting always uses the host path, even at zero temperature.
+
 ## Current support
 
 The tree path uses Model Runner V2 and continuous batching on one CUDA device.
@@ -55,8 +63,11 @@ and full target/draft graph execution, including direct and generic FlexAttentio
 block-mask builders. These paths are **implemented, awaiting server validation**;
 the earlier eager benchmark is not evidence for their correctness or performance.
 Tree inputs, draft outputs and both partial/full generic block lists use
-persistent storage that is refreshed before replay. Host tree construction,
-verification and accepted-path cache commit remain outside the *forward* graphs.
+persistent storage that is refreshed before replay. Greedy GPU expansion is part
+of the draft forward graph under FULL replay (the same operations run eagerly
+without it). Publishing reads one packed batch of counts, tokens, parents and
+depths back to the host. Host fallback expansion, verification and accepted-path
+cache commit remain outside the *forward* graphs.
 Generic mask construction also remains outside the graphs and adds persistent-buffer
 memory; measure its startup and steady-state costs separately.
 
@@ -193,6 +204,14 @@ each pass, outside the timed section. Captured graphs alone do not prove replay
 on actual requests: use a separate short profiling run to verify replay, and
 measure performance again without profiling. The
 [Chinese profiling guide](treespark_profiling.zh-CN.md) includes server commands.
+
+For a matched comparison with `benchmarks/benchmark_treespark.py`, run
+`--execution full --modes dspark chain7 adapt0.05 --draft-sample-method greedy`
+with `--no-gpu-tree-expand` and again with `--gpu-tree-expand --beam-width 8`.
+Use separate output directories; keep the corpus, KV commit option, batch size,
+warmup and repeats identical. Compare accepted tokens **and** verified nodes per
+round alongside tokens/s. Profile separate runs: a shorter `treespark.publish`
+range alone does not measure the work moved into the draft graph.
 
 ## Correctness checks
 

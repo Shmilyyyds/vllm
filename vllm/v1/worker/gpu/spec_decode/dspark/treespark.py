@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.spec_decode.dspark.greedy_tree import GreedyTreeExpansion
 from vllm.v1.worker.gpu.spec_decode.dspark.kv_commit import (
     TreeKVCommitGraphs,
     commit_kv_eager,
@@ -329,13 +330,25 @@ class TreeSparkSpeculator(DSparkSpeculator):
         super().__init__(vllm_config, device)
         assert self.speculative_config.treespark is not None
         self.tree_config = self.speculative_config.treespark
-        # TreeSpark saves base logits, so native per-position draft logits are
-        # unnecessary even when the target uses stochastic sampling.
+        # Verification uses the tree, not native per-position draft logits.
         self.use_draft_logits = False
         self.target_vocab_size = vllm_config.model_config.get_vocab_size()
         self.trees: dict[str, DraftTree] = {}
         self.latest_drafts: DraftTokenIds | None = None
         self._base_logits = TreeSparkDraftLogits(self.max_num_reqs)
+        self._gpu_tree = (
+            GreedyTreeExpansion(
+                self.tree_config,
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                self.target_vocab_size,
+                self._draft_topk,
+                device,
+            )
+            if self.tree_config.gpu_tree_expand
+            and self.speculative_config.draft_sample_method == "greedy"
+            else None
+        )
 
     def propose(
         self,
@@ -358,6 +371,16 @@ class TreeSparkSpeculator(DSparkSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         self._base_logits.reset()
+        if self._gpu_tree is not None:
+            self._gpu_tree.num_valid_reqs = 0
+            if dummy_run or num_speculative_tokens != 0:
+                self._gpu_tree.stage_policy(
+                    input_batch.num_reqs,
+                    input_batch.idx_mapping,
+                    num_sampled,
+                    temperature,
+                    dummy_run=dummy_run,
+                )
         draft_tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -378,7 +401,11 @@ class TreeSparkSpeculator(DSparkSpeculator):
             num_speculative_tokens=num_speculative_tokens,
         )
         if not dummy_run and not is_profile and num_speculative_tokens != 0:
-            self._base_logits.mark_valid(input_batch.num_reqs)
+            if self._gpu_tree is None:
+                self._base_logits.mark_valid(input_batch.num_reqs)
+            else:
+                # Python in _generate_draft does not run on FULL replay.
+                self._gpu_tree.num_valid_reqs = input_batch.num_reqs
         return draft_tokens
 
     @profiled("draft.generate")
@@ -402,7 +429,11 @@ class TreeSparkSpeculator(DSparkSpeculator):
         logits = self.model.compute_draft_logits(hidden[indices]).view(
             num_reqs, self.num_speculative_steps, -1
         )
-        self._base_logits.store(logits)
+        if self._gpu_tree is None:
+            self._base_logits.store(logits)
+        else:
+            anchors = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            self._gpu_tree.expand(self.model, logits, anchors)
 
     def _conditional(
         self,
@@ -439,6 +470,18 @@ class TreeSparkSpeculator(DSparkSpeculator):
     def publish(
         self, batch: InputBatch, sampler: Sampler, num_sampled: torch.Tensor
     ) -> torch.Tensor:
+        if self._gpu_tree is not None:
+            result, proposals = self._gpu_tree.consume(batch.num_reqs)
+            for req_id, tree in zip(batch.req_ids, proposals, strict=True):
+                if tree.tokens:
+                    self.trees[req_id] = tree
+                else:
+                    self.trees.pop(req_id, None)
+            self.latest_drafts = DraftTokenIds(
+                batch.req_ids, [tree.tokens.copy() for tree in proposals]
+            )
+            return result
+
         config = self.tree_config
         draft_sample_method = self.speculative_config.draft_sample_method
         result = torch.zeros(

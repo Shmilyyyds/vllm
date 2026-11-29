@@ -224,8 +224,11 @@ def engine_options(args, max_model_len: int) -> dict:
                 "calibration_a": 0.6684,
                 "calibration_b": -0.4587,
             }
-        if "treespark" in spec and args.commit_kv_cudagraph:
-            spec["treespark"]["commit_kv_cudagraph"] = True
+        if "treespark" in spec:
+            spec["treespark"]["gpu_tree_expand"] = args.gpu_tree_expand
+            spec["treespark"]["beam_width"] = args.beam_width
+            if args.commit_kv_cudagraph:
+                spec["treespark"]["commit_kv_cudagraph"] = True
         options["speculative_config"] = spec
     if args.profile:
         profiler = {"profiler": args.profile}
@@ -556,6 +559,14 @@ def main() -> int:
         help="Opt in to TreeSpark KV commit graphs (single-request synchronous full); "
              "does not change DSpark or the target/draft forward graphs",
     )
+    parser.add_argument(
+        "--gpu-tree-expand", action=argparse.BooleanOptionalAction, default=True,
+        help="Batch greedy expansion on GPU; --no-gpu-tree-expand uses the host heap",
+    )
+    parser.add_argument(
+        "--beam-width", type=int, default=8,
+        help="Maximum parents per depth for greedy GPU expansion (1-64)",
+    )
     parser.add_argument("--skip", type=int, default=8)
     parser.add_argument(
         "--async-scheduling", action="store_true",
@@ -598,6 +609,8 @@ def main() -> int:
     )
     parser.add_argument("--worker", choices=MODES, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if not 1 <= args.beam_width <= 64:
+        parser.error("--beam-width must be between 1 and 64")
     if args.draft_topk is not None and args.draft_topk < 1:
         parser.error("--draft-topk must be positive")
     if args.skip < 0 or args.warmup < 0 or min(

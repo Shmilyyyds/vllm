@@ -64,6 +64,8 @@ def test_treespark_benchmark_compile_short_context(vllm_runner, monkeypatch):
         generic_attention=False,
         draft_sample_method=None,
         draft_topk=None,
+        gpu_tree_expand=False,  # Use the original host heap as the eager reference.
+        beam_width=8,
         commit_kv_cudagraph=False,
         profile=None,
     )
@@ -73,6 +75,7 @@ def test_treespark_benchmark_compile_short_context(vllm_runner, monkeypatch):
         expected = baseline.generate_greedy_logprobs(prompts, 4, 5)
 
     args.execution = "compile"
+    args.gpu_tree_expand = True
     options = engine_options(args, max_model_len=384)
     with vllm_runner(options.pop("model"), **options) as runner:
         actual = runner.generate_greedy_logprobs(prompts, 4, 5)
@@ -633,6 +636,8 @@ def test_treespark_kv_commit_graph_matches_same_full_tree(vllm_runner, monkeypat
         generic_attention=False,
         draft_sample_method=None,
         draft_topk=None,
+        gpu_tree_expand=True,
+        beam_width=8,
         profile=None,
     )
     bench = Path(__file__).resolve().parents[6] / "benchmarks/benchmark_treespark.py"

@@ -150,13 +150,14 @@ PyTorch 模式未找到对应请求的时间线文件时会报错，避免把未
 | `attention.metadata`、`attention.block_mask.direct`、`attention.block_mask.generic` | 观察掩码构建；direct/generic 是不同构建路径 |
 | `target.forward` | 目标模型计算；也可能包含掩码重建，关注多分支增加候选后的成本 |
 | `target.sample`、`treespark.verify_batch`、`treespark.verify_path` | 前者包含采样处理和验证；树的后两项逐层嵌套，观察结果读回与等待 |
-| `draft.generate`、`draft.backbone`、`dspark.select_chain` | 原生 DSpark 的 generate 包含 backbone 和单链选择；TreeSpark 的 generate 包含 backbone 和基础输出头 |
-| `treespark.publish`、`treespark.expand` | 构树与发布候选；观察 GPU 空档是否跟随候选读回、Python 决策 |
+| `draft.generate`、`draft.backbone`、`dspark.select_chain` | 原生 DSpark 在 generate 内选链；TreeSpark 默认在 greedy generate 内用新 logits 逐层建树，CPU 堆回退时 generate 只保留基础 logits |
+| `treespark.publish`、`treespark.expand` | 默认 greedy 的 publish 整批读回一次并组装树；只有 `--no-gpu-tree-expand` 或 `probabilistic` 回退时才会在 publish 内看到逐父节点的 `treespark.expand` |
 | `treespark.commit` | hidden states / KV 整理；观察 `chain7` 是否仍有大量索引读写 |
 
-`draft.generate` 在两种实现中的边界不同：比较草稿总代价时，TreeSpark 还要看
-它后面的 `treespark.publish`，不能只按同名范围直接比较。父范围已包含子范围，
-例如 `treespark.verify_batch` 包含 `treespark.verify_path`，这些时间不能相加。
+比较起草总代价时，要看草稿生成到 `treespark.publish` 结束的整个区间，而不能只比
+publish。FULL 回放不会重新执行图内的 Python 标记，应在真实请求中定位草稿的
+`cudaGraphLaunch` 及其 GPU 工作，不要把缺少 `draft.generate` 标记解释为没有建树。
+父范围已包含子范围，例如 `treespark.verify_batch` 包含 `treespark.verify_path`，不能重复相加。
 `--profile` 自动给子进程启用 `TREESPARK_PROFILE_RANGES=1` 阶段标注；默认不启用，
 正常性能复测无需手动设置这个环境变量。未传入 `--profile` 时，脚本将标注设置为
 关闭，并移除继承的 `TREESPARK_PROFILE_KIND`，避免上次诊断留下的环境变量影响测速。
@@ -292,7 +293,7 @@ GPU、FlexAttention 配置。默认使用同步调度，另设异步调度验收
 | `full` | `VLLM_COMPILE` | `FULL_AND_PIECEWISE`，解码优先完整图，预填充分段图 |
 
 表格描述的是传入设置。实际目标模型和草稿模型采用什么模式，还要检查 worker
-状态和生成时间线；`full` 也不表示 Python 构树、验证和 KV 整理全部装进一张图。
+状态和生成时间线；`full` 可以将 greedy 建树纳入草稿图，但发布、验证和 KV 整理不在这张图内。
 
 benchmark 的每批 token 预算现在不超过 `batch_size × max_model_len`，
 并对所有模式和执行方式使用同一规则。例如 batch size 为 1、序列上限为 384
@@ -311,8 +312,8 @@ generic 路径现在会把“部分可见块”和“整块可见块”的索引
 空树仍生成一个普通目标 token。结构化输出请求仍走普通目标解码，
 与树请求混合运行也不代表语法约束已经支持树验证。思考预算和返回采样候选集合
 已有树路径实现，**待服务器验证**：前者只读取本分支祖先，后者只返回最终接受
-路径的候选集合。Python 构树和验证中的同步
-仍然存在，开启异步调度本身不能证明吞吐提升。
+路径的候选集合。默认 greedy 只在发布时整批读回，CPU 堆回退仍有逐父节点同步；
+验证中的同步也仍然存在。开启异步调度本身不能证明吞吐提升。
 
 ### 7.1. 准备环境并运行小检查
 
@@ -742,3 +743,35 @@ export CUDA_VISIBLE_DEVICES=2
 ```
 
 新目录 `commit-kv-perf-*/` 里不启用 profiler。每种方法用同样的 6×17 个完整请求，一次预热、三次正式测量。脚本核对两边的每个 token 和同一方法的验收统计，确认每次正式测量的图回放计数有增长，然后打印 off → on 的 tok/s 中位数、相对变化，以及同机同配置的 `dspark` 参考速度。它不要求 TreeSpark 与 DSpark 的输出逐项相等。`summary.json` 的 `tok_per_s_each` 能看到三次各自的波动；提升若和波动一样大，应在空闲 GPU 上复测，不要宣布胜负。单独使用原 `benchmark_treespark.py` 时，不带 `--commit-kv-cudagraph` 就是老搬法。真有录图错误（如启动显存不足）会报错，不会静默重试；去掉开关可恢复老路径。
+
+## 9. Greedy 建树：CPU 堆与 GPU 草稿图 A/B
+
+沿用 7.1 的服务器环境、`$PY` 和 `$ASSETS`。以下命令复用 `commit-vs-dspark-bdRK5VdU`
+的 102 条输入、模型、FULL 执行、KV commit 图和预热次数；只切换 TreeSpark 的建树实现。
+`dspark` 是同配置基准，`native_dspark` 保留原生默认设置，这两个模式都不受建树开关影响。
+
+```bash
+ROOT="$(mktemp -d "$ASSETS/runs/treespark_expand_XXXXXXXX")"
+common=(--target "$ASSETS/checkpoints/Qwen3-4B"
+        --draft "$ASSETS/checkpoints/dspark_qwen3_4b_block7" --data-dir "$ASSETS/eval_datasets"
+        --execution full --commit-kv-cudagraph --modes dspark native_dspark chain7 adapt0.05
+        --draft-sample-method greedy --skip 8 --per-dataset 17 --max-new-tokens 150
+        --batch-size 1 --warmup 1)
+bench() { "$PY" -P -u benchmarks/benchmark_treespark.py "${common[@]}" "$@"; }
+
+# 正式测速：两次独立启动，不开 profiler。
+bench --no-gpu-tree-expand --repeats 3 --output "$ROOT/host"
+bench --gpu-tree-expand --beam-width 8 --repeats 3 --output "$ROOT/gpu"
+
+# 诊断另起进程。两边都采集首个已选请求，最多跟踪 256 次迭代。
+trace=(--repeats 1 --profile torch --profile-requests 1 --profile-delay 0 --profile-steps 256)
+bench --no-gpu-tree-expand "${trace[@]}" --output "$ROOT/host-trace"
+bench --gpu-tree-expand --beam-width 8 "${trace[@]}" --output "$ROOT/gpu-trace"
+```
+
+先按题核对 `host/` 与 `gpu/` 下同一模式 `*-rep*-outputs.json` 的 `token_ids` 和
+`finish_reason`，再比较 `summary.md` 中的 `accepted/round`、`nodes/round` 和 tokens/s。
+`beam_width=8` 限制的是下一层继续展开的父节点数，不是每个父节点的孩子数；
+`adapt0.05` 的候选路径可以变化，不能仅凭 publish 变短宣称加速。若要定位束宽影响，
+可单独以 `--beam-width 64` 重跑该模式（此基准的节点预算为 64）。历史 accepted/round
+（chain7 为 3.668、adapt0.05 为 4.602）及 adapt0.05 的 13.113 nodes/round 仅作参照，不是本次实测。
