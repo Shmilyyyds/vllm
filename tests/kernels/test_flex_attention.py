@@ -469,6 +469,7 @@ def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
         _prepare_dflash_inputs_to_capture,
     )
     from vllm.v1.worker.gpu.spec_decode.dspark.cudagraph import TreeAttentionBuffers
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree import DraftTree
     from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
     from vllm.v1.worker.utils import AttentionGroup
 
@@ -533,14 +534,10 @@ def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
         output = attend()
 
     pages = torch.tensor([5, 2, 7, 3], dtype=torch.int32, device=device)
-    chain = torch.ones(4, 4, dtype=torch.bool, device=device).tril()
-    branches = chain.clone()
-    branches[2, 1] = False
-    branches[3, 2] = False
-    reparented = branches.clone()
-    reparented[3, 1] = False
-    reparented[3, 2] = True
-    for seq_len, num_queries, visibility in (
+    chain = DraftTree([1, 2, 3], [0, 1, 2], [1, 2, 3])
+    branches = DraftTree([1, 2, 3], [0, 0, 1], [1, 1, 2])
+    reparented = DraftTree([1, 2, 3], [0, 0, 2], [1, 1, 2])
+    for seq_len, num_queries, proposal in (
         (4, 4, None),
         (20, 4, chain),
         (36, 4, branches),
@@ -563,14 +560,16 @@ def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
         prefix_len = seq_len - num_queries
         positions = torch.arange(4, device=device) + prefix_len
         tree = None
-        if is_tree and visibility is not None:
+        if is_tree and proposal is not None:
+            count = num_queries - 1
             tree = TreeSparkBatch(
-                trees={},
-                anchor_offsets=torch.zeros(1, dtype=torch.int64, device=device),
-                visibility=visibility[None],
-                positions=prefix_len + visibility.sum(dim=-1) - 1,
-                logit_depths=torch.zeros(4, dtype=torch.int32, device=device),
-                draft_path_rows=torch.zeros(4, 3, dtype=torch.int64, device=device),
+                trees={0: proposal},
+                req_meta=[(0, 0, count, count)],
+                base_positions=positions,
+                cu_logits=[0, num_queries],
+                num_logits=num_queries,
+                max_depth=3,
+                width=count + 1,
             )
         tree_inputs.stage(tree, positions, num_actual_tokens=num_queries)
         builder.build(0, common)
@@ -582,8 +581,10 @@ def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
         if causal:
             logical_q = prefix_len + torch.arange(num_queries, device=device)
             visible = logical_k[None] <= logical_q[:, None]
-        if is_tree and visibility is not None:
-            visible[:, prefix_len:] = visibility[:num_queries, :num_queries]
+        if is_tree and proposal is not None:
+            visible[:, prefix_len:] = torch.tensor(
+                proposal.attention_mask(num_queries - 1), device=device
+            )
         mask = torch.zeros(4, 128, dtype=torch.bool, device=device)
         mask[:num_queries, physical_k] = visible
 
@@ -593,7 +594,7 @@ def test_flex_full_graph_replay_refreshes_context_and_tree_mask(
             )
 
         torch.testing.assert_close(output, reference(), atol=1e-4, rtol=1e-4)
-        if is_tree and seq_len == 36 and visibility is branches:
+        if is_tree and seq_len == 36 and proposal is branches:
             # Changing a sibling's value must leave the other branch unchanged.
             previous = output.clone()
             value[:, :, physical_k[prefix_len + 2]].add_(32)
@@ -688,6 +689,143 @@ def test_flex_generic_full_graph_refreshes_partial_and_full_block_lists():
             query, key, value, attn_mask=mask
         )
         torch.testing.assert_close(output, reference, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or TORCH_VERSION < DIRECT_BUILD_VERSION,
+    reason="Fused direct metadata requires NVIDIA CUDA and PyTorch >= 2.9",
+)
+@pytest.mark.parametrize("full_graph", [False, True])
+@torch.inference_mode()
+def test_flex_fused_direct_metadata_matches_reference(monkeypatch, full_graph):
+    """Reuse the same storage across aligned, mixed, padded and shrinking batches."""
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends import flex_attention as flex
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    config = create_vllm_config(
+        max_model_len=1600,
+        num_gpu_blocks=128,
+        max_num_seqs=2,
+        max_num_batched_tokens=512,
+    )
+    config.compilation_config.cudagraph_mode = (
+        CUDAGraphMode.FULL if full_graph else CUDAGraphMode.NONE
+    )
+    spec = create_standard_kv_cache_spec(config)
+    builder = FlexAttentionMetadataBuilder(spec, [], config, device)
+    reference = FlexAttentionMetadataBuilder(spec, [], config, device)
+    addresses = None
+
+    cases = [([80], [q], q) for q in (14, 16, 21, 25)]
+    if full_graph:
+        cases.append(([80], [14], 32))
+    cases.extend(
+        [
+            ([512], [512], 512),
+            ([80, 48], [16, 16], 32),
+            ([80], [80], 80),  # The last alias of page 3 is still in the future.
+            ([1600], [64], 64),  # 100 blocks, 4 groups.
+            ([80], [14], 14),  # 5 blocks, 1 group.
+            ([80, 64], [5, 5], 10),  # Old direct path writes to the same buffers.
+            ([320], [48], 48),  # 20 blocks, 3 groups, including previously idle rows.
+        ]
+    )
+    for step, (lengths, queries, padded) in enumerate(cases):
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=lengths, query_lens=queries),
+            16,
+            device,
+            max_block_idx=128,
+            arange_block_indices=True,
+        )
+        common.num_actual_tokens = padded
+        table = common.block_table_tensor
+        table.add_(step + 1).remainder_(127).add_(1)
+        if queries == [80]:
+            table[0] = table.new_tensor([3, 0, 5, 3, 7])
+        if lengths == [1600]:
+            # Repeat a page both within a 32-lane tile and across tiles.
+            table[0, 29:34] = 126
+        # Disable only Triton metadata, not direct_build (that selects a
+        # different, generic algorithm). Both builders use real CUDA tensors.
+        with monkeypatch.context() as m:
+            m.setattr(flex, "HAS_TRITON", False)
+            ref = reference.build(0, common)
+        out = builder.build(0, common)
+        fused = queries != [5, 5]
+        assert ref.direct_build and out.direct_build
+        assert (out.num_blocks_per_seq is None) == fused
+        n = len(lengths)
+        assert torch.equal(out.query_start_loc[: n + 1], ref.query_start_loc[: n + 1])
+        for field in ("seq_lens", "decode_offset", "physical_to_logical"):
+            assert torch.equal(getattr(out, field)[:n], getattr(ref, field)[:n])
+        assert torch.equal(out.doc_ids, ref.doc_ids)
+        mask, expected = out.block_mask, ref.block_mask
+        assert mask is not None and expected is not None
+        assert torch.equal(mask.kv_num_blocks, expected.kv_num_blocks)
+        for g, count in enumerate(mask.kv_num_blocks.flatten().tolist()):
+            actual = mask.kv_indices[0, 0, g]
+            assert torch.equal(actual[:count], expected.kv_indices[0, 0, g, :count])
+            if fused:
+                assert (out.persistent_kv_indices[g, count:] == -1).all()
+        pointers = tuple(
+            buf.data_ptr()
+            for buf in (
+                out.query_start_loc,
+                out.seq_lens,
+                out.decode_offset,
+                out.doc_ids,
+                out.physical_to_logical,
+                mask.kv_num_blocks,
+                mask.kv_indices,
+            )
+        )
+        if addresses is None:
+            addresses = pointers
+        assert pointers == addresses
+        if full_graph:
+            assert mask.kv_indices.shape == expected.kv_indices.shape
+        if full_graph and (queries == [80] or padded > sum(queries)):
+            q = torch.randn(1, 1, padded, 64, device=device)
+            k = torch.randn(1, 1, out.total_cache_tokens, 64, device=device)
+            v = torch.randn_like(k)
+            opts = flex.get_kernel_options(q, 16, 16, True)
+            actual = flex.flex_attention_compiled(
+                q, k, v, block_mask=mask, kernel_options=opts
+            )
+            baseline = flex.flex_attention_compiled(
+                q, k, v, block_mask=expected, kernel_options=opts
+            )
+            torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+            assert not actual[:, :, sum(queries) :].count_nonzero()
+
+    # Invalid physical pages and a narrower-than-advertised table are not
+    # valid inputs to the scatter-based reference; check the safe result directly.
+    common = create_common_attn_metadata(BatchSpec([80], [16]), 16, device)
+    backing = torch.tensor(
+        [[3, 9, -1, 9, 128, 9, 7, 9]], device=device, dtype=torch.int32
+    )
+    common.block_table_tensor = backing[:, ::2]
+    out = builder.build(0, common)
+    assert out.num_blocks_per_seq is None
+    assert out.block_mask.kv_num_blocks.item() == 2
+    assert out.block_mask.kv_indices[0, 0, 0, :2].tolist() == [3, 7]
+    live = (out.physical_to_logical[0] >= 0).nonzero().flatten()
+    assert live.tolist() == [3, 7]
+    assert out.physical_to_logical[0, live].tolist() == [0, 3]
+    if full_graph:
+        empty = create_common_attn_metadata(BatchSpec([0], [0]), 16, device)
+        empty.num_actual_tokens = 16
+        out = builder.build(0, empty)
+        assert out.num_blocks_per_seq is None
+        assert not out.block_mask.kv_num_blocks.count_nonzero()
+        assert (out.block_mask.kv_indices == -1).all()
+        assert (out.physical_to_logical[0] == -1).all()
+        assert not out.doc_ids.count_nonzero()
 
 
 def test_physical_to_logical_mapping_handles_reused_blocks():

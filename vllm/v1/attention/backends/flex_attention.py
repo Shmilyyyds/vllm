@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 from vllm.profiler.benchmark import profiled
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -42,6 +43,10 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+)
+from vllm.v1.attention.ops.flex_attention_metadata import (
+    build_flex_block_list,
+    stage_flex_paged_metadata,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -430,10 +435,10 @@ class FlexAttentionMetadata:
     num_reqs: int
     physical_to_logical: torch.Tensor
     decode_offset: torch.Tensor
-    num_blocks_per_seq: torch.Tensor
     persistent_kv_indices: torch.Tensor
     persistent_kv_num_blocks: torch.Tensor
     persistent_doc_ids: torch.Tensor
+    num_blocks_per_seq: torch.Tensor | None = None
 
     # For logging.
     num_input_tokens: int = 0  # Number of tokens including padding.
@@ -805,7 +810,11 @@ class FlexAttentionMetadata:
         # physical page ids (see physical_to_logical_mapping). With batched
         # decode, max_seq_len is the batch max while shorter requests still
         # index all columns up to that max unless masked here.
-        num_blocks = self.num_blocks_per_seq[self.doc_ids]
+        num_blocks_per_seq = self.num_blocks_per_seq
+        if num_blocks_per_seq is None:
+            # A layer-specific hint/window can rebuild a formerly fused mask.
+            num_blocks_per_seq = cdiv(self.seq_lens[: self.num_reqs], self.block_size)
+        num_blocks = num_blocks_per_seq[self.doc_ids]
         past_seq = self.logical_block_ids[None, :] >= num_blocks[:, None]
         used_pages.masked_fill_(past_seq, 0)
 
@@ -890,6 +899,11 @@ class FlexAttentionMetadata:
             kv_indices = copy_to_persistent(self.persistent_kv_indices, kv_indices)
         kv_num_blocks = copy_to_persistent(self.persistent_kv_num_blocks, kv_num_blocks)
 
+        return self._wrap_block_list(kv_num_blocks, kv_indices)
+
+    def _wrap_block_list(
+        self, kv_num_blocks: torch.Tensor, kv_indices: torch.Tensor
+    ) -> BlockMask:
         block_mask_kwargs = {
             "seq_lengths": (self.num_actual_tokens, self.total_cache_tokens),
             "kv_num_blocks": kv_num_blocks[None, None],
@@ -925,19 +939,20 @@ class FlexAttentionMetadata:
         return block_mask
 
     def __post_init__(self):
-        # Create a lookup mapping from query indices -> request number
-        self.doc_ids = _offsets_to_doc_ids_tensor(
-            self.query_start_loc_cpu, self.query_start_loc.device
-        )
-        if self.persistent_block_mask:
-            # query_start_loc excludes graph padding. Refresh padded rows too,
-            # so a smaller batch never inherits request ids from an older one.
-            persistent_doc_ids = self.persistent_doc_ids[: self.num_actual_tokens]
-            persistent_doc_ids.zero_()
-            copy_to_persistent(persistent_doc_ids, self.doc_ids)
-            self.doc_ids = persistent_doc_ids
-        else:
-            self.doc_ids = copy_to_persistent(self.persistent_doc_ids, self.doc_ids)
+        if self.doc_ids is None:
+            # Create a lookup mapping from query indices -> request number
+            self.doc_ids = _offsets_to_doc_ids_tensor(
+                self.query_start_loc_cpu, self.query_start_loc.device
+            )
+            if self.persistent_block_mask:
+                # query_start_loc excludes graph padding. Refresh padded rows too,
+                # so a smaller batch never inherits request ids from an older one.
+                persistent_doc_ids = self.persistent_doc_ids[: self.num_actual_tokens]
+                persistent_doc_ids.zero_()
+                copy_to_persistent(persistent_doc_ids, self.doc_ids)
+                self.doc_ids = persistent_doc_ids
+            else:
+                self.doc_ids = copy_to_persistent(self.persistent_doc_ids, self.doc_ids)
         self.num_blocks = self.total_cache_tokens // self.block_size
 
         self.mask_mod = self.get_mask_mod()
@@ -1030,16 +1045,22 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         # initialize later when we can access block_table
         self.persistent_physical_to_logical = None
         self.persistent_kv_indices = None
+        self._first_pages: torch.Tensor | None = None
+        self._kv_cols_high_water = 0
         self.persistent_rswa_kv_indices = None
         self.generic_block_mask_buffers: _PersistentBlockMaskBuffers | None = None
         self.tree_visibility: torch.Tensor | None = None
         self.tree_anchor_offsets: torch.Tensor | None = None
 
         self.custom_logical_mask_mod: _mask_mod_signature | None = None
+        layers = get_layers_from_vllm_config(vllm_config, Attention, self.layer_names)
+        self._has_layer_mask = any(
+            layer.sliding_window is not None
+            or getattr(layer, "logical_mask_mod", None) is not None
+            or getattr(layer, "block_sparsity_hint", None) is not None
+            for layer in layers.values()
+        )
         if self._uses_full_cudagraphs():
-            layers = get_layers_from_vllm_config(
-                vllm_config, Attention, self.layer_names
-            )
             self.custom_logical_mask_mod = self._maybe_get_custom_mask_mod(layers)
 
     @staticmethod
@@ -1096,7 +1117,10 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             common_prefix_len=0, common_attn_metadata=common_attn_metadata
         )
 
-    def _maybe_get_custom_mask_mod(self, layers) -> _mask_mod_signature | None:
+    @staticmethod
+    def _maybe_get_custom_mask_mod(
+        layers: dict[str, Attention],
+    ) -> _mask_mod_signature | None:
         mask_mods = {
             getattr(layer, "logical_mask_mod", None) for layer in layers.values()
         }
@@ -1110,6 +1134,75 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
     def _uses_full_cudagraphs(self) -> bool:
         mode = self.vllm_config.compilation_config.cudagraph_mode
         return mode is not None and mode.has_full_cudagraphs()
+
+    def _can_use_fused_direct_build(
+        self,
+        common: CommonAttentionMetadata,
+        uses_paged_kv: bool,
+        logical_mask_mod: _mask_mod_signature,
+        sliding_window: int | None,
+    ) -> bool:
+        if not (
+            HAS_TRITON
+            and self.device.type == "cuda"
+            and torch.version.cuda is not None
+            and uses_paged_kv
+            and self.direct_build
+            and self.kv_block_size == self.block_size
+            and common.causal is True
+            and logical_mask_mod is causal_mask_mod
+            and not self._has_layer_mask
+            and sliding_window is None
+            and getattr(self.kv_cache_spec, "sliding_window", None) is None
+            and self.rswa_window is None
+            and common.mm_req_doc_ranges is None
+            and common.num_reqs > 0
+            and common.num_actual_tokens > 0
+        ):
+            return False
+        # FULL padding belongs to request zero. Eager doc_ids stop at the
+        # last real token, and multi-request groups must not mix requests.
+        if common.num_reqs == 1 and self._uses_full_cudagraphs():
+            return True
+        spec = self.vllm_config.speculative_config
+        if common.num_reqs > 1 and spec and spec.enable_adaptive_verification:
+            # The real device boundaries can differ from the host's in this mode.
+            return False
+        starts = common.query_start_loc_cpu[: common.num_reqs + 1].numpy()
+        return bool(
+            starts[0] == 0
+            and starts[-1] == common.num_actual_tokens
+            and not (starts[1:-1] % self.q_block_size).any()
+        )
+
+    @profiled("attention.block_mask.direct")
+    def _build_block_mask_direct_fused(
+        self, meta: FlexAttentionMetadata, first_pages: torch.Tensor
+    ) -> BlockMask:
+        groups = cdiv(meta.num_actual_tokens, meta.q_block_size)
+        cols = meta.persistent_kv_indices.shape[1]
+        max_pages = cdiv(meta.max_seq_len, meta.block_size)
+        clear_end = min(cols, max(self._kv_cols_high_water, max_pages + 1))
+        counts = meta.persistent_kv_num_blocks[:groups]
+        indices = meta.persistent_kv_indices[:groups]
+        assert meta.doc_ids is not None
+        build_flex_block_list(
+            meta.query_start_loc,
+            meta.seq_lens,
+            meta.decode_offset,
+            meta.doc_ids,
+            first_pages,
+            counts,
+            indices,
+            clear_end,
+            meta.block_size,
+            meta.q_block_size,
+        )
+        # This must span all groups ever written, not just the previous step.
+        self._kv_cols_high_water = max(self._kv_cols_high_water, min(cols, max_pages))
+        if not meta.persistent_block_mask:
+            indices = indices[:, : max(1, max_pages)]
+        return meta._wrap_block_list(counts, indices)
 
     @profiled("attention.metadata")
     def build(
@@ -1128,7 +1221,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
         slot_mapping = common_attn_metadata.slot_mapping
-        num_blocks_per_seq = cdiv(seq_lens, self.block_size)
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
@@ -1139,9 +1231,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         )
         total_cache_tokens = num_gpu_blocks * block_size
 
-        inverse_block_table = physical_to_logical_mapping(
-            block_table_tensor, seq_lens, block_size, num_gpu_blocks
-        )
         if self.persistent_physical_to_logical is None:
             max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
             self.persistent_physical_to_logical = torch.empty(
@@ -1152,12 +1241,10 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             )
 
         if self.persistent_kv_indices is None:
-            self.persistent_kv_indices = torch.empty(
-                self.max_num_query_groups,
-                # FULL graphs retain full-capacity rows across context growth,
-                # including draft attention without a tree visibility mask.
-                # Reserve the kernel's one-past-last-block prefetch sentinel.
-                self.max_num_kv_indices + self._uses_full_cudagraphs(),
+            self.persistent_kv_indices = torch.full(
+                # Include the one-past-last-block prefetch sentinel.
+                (self.max_num_query_groups, self.max_num_kv_indices + 1),
+                fill_value=-1,
                 dtype=torch.int32,
                 device=self.device,
             )
@@ -1181,13 +1268,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             if use_rswa
             else self.persistent_kv_num_blocks
         )
-
-        copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
-
-        offset_tensor = common_attn_metadata.compute_num_computed_tokens()
-        copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
-        copy_to_persistent(self.persistent_query_start_loc, query_start_loc)
-        copy_to_persistent(self.persistent_seq_lens, seq_lens)
 
         rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
         if use_rswa and rswa_prefix_lens is not None:
@@ -1222,6 +1302,54 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 logical_mask_mod = self.custom_logical_mask_mod
             sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
 
+        fused = self._can_use_fused_direct_build(
+            common_attn_metadata, uses_paged_kv, logical_mask_mod, sliding_window
+        )
+        doc_ids = None
+        num_blocks_per_seq = None
+        first_pages = None
+        if fused:
+            if self._first_pages is None:
+                self._first_pages = torch.empty(
+                    (
+                        self.persistent_seq_lens.numel(),
+                        cdiv(self.max_model_len, block_size),
+                    ),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+            # Keep a compact logical-page scratch row per request; the block
+            # table itself may be narrower on this step (or have a row stride).
+            first_pages = self._first_pages[:num_reqs, : block_table_tensor.shape[1]]
+            doc_ids = self.persistent_doc_ids[:num_actual_tokens]
+            stage_flex_paged_metadata(
+                query_start_loc,
+                seq_lens,
+                block_table_tensor,
+                self.persistent_query_start_loc,
+                self.persistent_seq_lens,
+                self.persistent_offset_tensor,
+                doc_ids,
+                self.persistent_physical_to_logical,
+                first_pages,
+                num_reqs,
+                block_size,
+            )
+        else:
+            num_blocks_per_seq = cdiv(seq_lens, block_size)
+            inverse = physical_to_logical_mapping(
+                block_table_tensor, seq_lens, block_size, num_gpu_blocks
+            )
+            copy_to_persistent(self.persistent_physical_to_logical, inverse)
+            copy_to_persistent(
+                self.persistent_offset_tensor,
+                common_attn_metadata.compute_num_computed_tokens(),
+            )
+            copy_to_persistent(self.persistent_query_start_loc, query_start_loc)
+            copy_to_persistent(self.persistent_seq_lens, seq_lens)
+            if self.direct_build and uses_paged_kv and not use_rswa:
+                self._kv_cols_high_water = persistent_kv_indices.shape[1]
+
         out = FlexAttentionMetadata(
             causal=common_attn_metadata.causal,
             logical_mask_mod=logical_mask_mod,
@@ -1253,6 +1381,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             persistent_kv_indices=persistent_kv_indices,
             persistent_kv_num_blocks=persistent_kv_num_blocks,
             persistent_doc_ids=self.persistent_doc_ids,
+            doc_ids=doc_ids,
             mm_prefix_range=common_attn_metadata.mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
             rswa_window=self.rswa_window,
@@ -1265,11 +1394,12 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         # Pre-build block_mask so it is ready before CUDA graph capture.
         # Without this, the lazy build in forward() would run non-graph-safe
         # ops (e.g. torch.nonzero) inside capture.
-        if out.block_mask is None:
-            if out.direct_build:
-                out.block_mask = out._build_block_mask_direct()
-            else:
-                out.block_mask = out.build_block_mask()
+        if first_pages is not None:
+            out.block_mask = self._build_block_mask_direct_fused(out, first_pages)
+        elif out.direct_build:
+            out.block_mask = out._build_block_mask_direct()
+        else:
+            out.block_mask = out.build_block_mask()
 
         return out
 

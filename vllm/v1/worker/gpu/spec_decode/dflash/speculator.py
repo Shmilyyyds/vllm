@@ -36,6 +36,17 @@ from vllm.v1.worker.utils import AttentionGroup
 logger = init_logger(__name__)
 
 
+def _prepare_replay_context_slots(
+    slot_mappings: torch.Tensor, num_context: int, num_live: int
+) -> tuple[int, int] | None:
+    """Mask unused graph slots and return the live KV interval outside the graph."""
+    if num_live > num_context:
+        return num_context, num_live
+    if num_live < num_context:
+        slot_mappings[:, num_live:num_context].fill_(PAD_SLOT_ID)
+    return None
+
+
 class DFlashSpeculator(DraftModelSpeculator):
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
 
@@ -218,24 +229,21 @@ class DFlashSpeculator(DraftModelSpeculator):
         """Eager work before a FULL replay: stage the inputs _prepare_graph_forward
         reads and store the context rows past the graph's num_context rows."""
         num_reqs = input_batch.num_reqs
-        num_target_tokens = input_batch.num_tokens
+        num_active_tokens = self._num_active_context_tokens(input_batch, dummy_run)
         num_context = self._num_graph_context_tokens(num_graph_reqs)
         self._store_hidden_states(
-            num_target_tokens, last_hidden_states, aux_hidden_states, num_context
+            num_active_tokens, last_hidden_states, aux_hidden_states, num_context
         )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
-        if dummy_run:
-            # Dummy block tables are placeholders: write no context K/V.
-            self._context_slot_mappings[:, :num_context].fill_(PAD_SLOT_ID)
-        elif num_target_tokens <= num_context:
-            # Rows past the batch keep stale positions but write no K/V.
-            self._context_slot_mappings[:, num_target_tokens:num_context].fill_(
-                PAD_SLOT_ID
-            )
-        else:
-            # Prefill context beyond the graph's rows is stored before replay.
-            self._precompute_context_kv(num_context, num_target_tokens)
+        # Dummy block tables are placeholders: write no context K/V.
+        eager_kv = _prepare_replay_context_slots(
+            self._context_slot_mappings,
+            num_context,
+            0 if dummy_run else num_active_tokens,
+        )
+        if eager_kv is not None:
+            self._precompute_context_kv(*eager_kv)
 
     def load_draft_model(
         self,
@@ -374,6 +382,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs, self.num_speculative_steps
         )
 
+    def _num_active_context_tokens(
+        self, input_batch: InputBatch, dummy_run: bool
+    ) -> int:
+        return input_batch.num_tokens
+
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
@@ -381,6 +394,8 @@ class DFlashSpeculator(DraftModelSpeculator):
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
     ) -> None:
+        if start == end:
+            return
         if dummy_run:
             context_slots: torch.Tensor | list[torch.Tensor | None] | None = None
         elif self._layer_group_idx is not None:
@@ -552,10 +567,13 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+            num_active_tokens = self._num_active_context_tokens(
+                input_batch, dummy_run or is_profile
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            self._store_hidden_states(
+                num_active_tokens, last_hidden_states, aux_hidden_states
+            )
+            self._precompute_context_kv(0, num_active_tokens, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -594,13 +612,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
+            num_active_tokens = self._num_active_context_tokens(
+                input_batch, dummy_run or is_profile
+            )
             self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
+                num_active_tokens, last_hidden_states, aux_hidden_states
             )
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            self._precompute_context_kv(0, num_active_tokens, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,

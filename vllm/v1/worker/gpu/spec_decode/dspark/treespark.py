@@ -99,6 +99,13 @@ class TreeSparkBatch:
     width: int
     accepted_src: list[int] = field(default_factory=list)
     accepted_dst: list[int] = field(default_factory=list)
+    last_valid_ctx_end: int | None = None
+
+    def active_context_tokens(self, num_tokens: int) -> int:
+        """Length of the committed prefix, including holes in earlier requests."""
+        if self.last_valid_ctx_end is None:
+            return num_tokens
+        return min(self.last_valid_ctx_end, num_tokens)
 
     @cached_property
     def valid_node_counts(self) -> dict[int, int]:
@@ -314,6 +321,12 @@ class TreeSparkBatch:
                 self.accepted_dst.extend(
                     range(anchor_row + 1, anchor_row + 1 + len(path))
                 )
+            if req == batch.num_reqs - 1 and not batch.is_prefilling_np[req]:
+                _, anchor, reserved, _ = self.req_meta[req]
+                if reserved:
+                    # commit packs accepted rows after the anchor. Only the
+                    # last request's rejected suffix can be dropped globally.
+                    self.last_valid_ctx_end = anchor + 1 + len(path)
             lengths.append(len(tokens))
             sampled.append(tokens + [-1] * (max_depth + 1 - len(tokens)))
             if need_selected:
@@ -437,6 +450,13 @@ class TreeSparkSpeculator(DSparkSpeculator):
             and self.speculative_config.draft_sample_method == "greedy"
             else None
         )
+
+    def _num_active_context_tokens(
+        self, input_batch: InputBatch, dummy_run: bool
+    ) -> int:
+        if dummy_run or input_batch.treespark is None:
+            return input_batch.num_tokens
+        return input_batch.treespark.active_context_tokens(input_batch.num_tokens)
 
     def propose(
         self,

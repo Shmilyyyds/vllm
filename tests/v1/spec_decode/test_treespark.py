@@ -711,45 +711,52 @@ def test_tree_verifies_a_noncontiguous_path():
     assert output == [2, 4, 5]
 
 
-@requires_cuda
-@pytest.mark.parametrize("mixed", [False, True])
-def test_verify_batch_matches_full_root_sampler_and_rowwise_tree_walk(mixed):
+def _tree_verify_sampler(batch, depth, temps, bias_first=False):
     from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     from vllm.v1.worker.gpu.sample.sampler import Sampler
-    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import (
-        TreeSparkBatch,
-        _generator,
-    )
     from vllm.v1.worker.gpu.states import RequestState
 
-    device = torch.device("cuda")
-    reserved = [3, 0, 2, 2] if mixed else [3]
-    batch = _tree_input_batch(reserved, [5, 3, 4, 3] if mixed else [5], device, pad=3)
-    n = batch.num_reqs
-    # The last request slot is allocated first. Compacting ordinary roots must
-    # preserve the actual slot's seed and the absolute query position.
-    states = RequestState(n, 256, 32, 2, 8, device)
-    for req_id in batch.req_ids:
-        states.add_request(req_id, 1, [0], 1, 16)
+    n, device = batch.num_reqs, batch.input_ids.device
+    states = RequestState(n, 256, 32, depth, 8, device)
+    for r, req_id in enumerate(batch.req_ids):
+        prefill = int(batch.prefill_len_np[r]) if batch.is_prefilling_np[r] else 1
+        states.add_request(req_id, prefill, [0] * prefill, int(prefill == 1), 16)
     states.apply_staged_writes()
+    # RequestState allocates the last slot first; use the actual slot's seed.
     slots = [states.req_id_to_index[r] for r in batch.req_ids]
     batch.idx_mapping_np = np.asarray(slots, dtype=np.int32)
     batch.idx_mapping = torch.tensor(slots, device=device)
     batch.expanded_idx_mapping = batch.idx_mapping[batch.expanded_idx_mapping]
-    sampler = Sampler(VllmConfig(), n, 8, device, states, num_speculative_tokens=2)
-    temps = [0.0, 0.75, 1.5, 1.0][:n]
+    sampler = Sampler(VllmConfig(), n, 8, device, states, num_speculative_tokens=depth)
     for r, slot in enumerate(slots):
         sampler.add_request(
             slot,
             SamplingParams(
                 temperature=temps[r],
                 seed=42 + r,
-                logit_bias={2: 5.0} if r == 0 and mixed else None,
+                logit_bias={2: 5.0} if r == 0 and bias_first else None,
             ),
         )
     sampler.apply_staged_writes()
+    return sampler
+
+
+@requires_cuda
+@pytest.mark.parametrize("mixed", [False, True])
+def test_verify_batch_matches_full_root_sampler_and_rowwise_tree_walk(mixed):
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import (
+        TreeSparkBatch,
+        _generator,
+    )
+
+    device = torch.device("cuda")
+    reserved = [3, 0, 2, 2] if mixed else [3]
+    batch = _tree_input_batch(reserved, [5, 3, 4, 3] if mixed else [5], device, pad=3)
+    n = batch.num_reqs
+    temps = [0.0, 0.75, 1.5, 1.0][:n]
+    sampler = _tree_verify_sampler(batch, 2, temps, bias_first=mixed)
     tree = DraftTree([1, 2, 3], [0, 0, 2], [1, 1, 2])
     proposals = {batch.req_ids[0]: tree}
     if mixed:
@@ -838,6 +845,71 @@ def test_verify_batch_matches_full_root_sampler_and_rowwise_tree_walk(mixed):
     assert src[:2] != dst[:2]  # exercise a non-identity greedy commit
     if not mixed:
         assert {"logit_depths", "draft_path_rows"}.isdisjoint(vars(batch_tree))
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("reserved", "lengths", "accepted", "prefill", "active"),
+    [
+        ([16], [17], [3], [], 4),
+        ([16], [17], [0], [], 1),  # Reserved placeholders, no proposal.
+        ([16, 0], [17, 5], [3, 0], [1], 22),
+        ([0, 12], [5, 13], [0, 2], [0], 8),
+        ([16, 12], [17, 13], [3, 2], [], 20),  # Keep the first tree's holes.
+        ([16], [17], [3], [0], 17),  # An unfinished prefill rejects no rows.
+    ],
+)
+def test_verify_only_trims_the_last_committed_context_suffix(
+    reserved, lengths, accepted, prefill, active
+):
+    from vllm.v1.worker.gpu.spec_decode.dspark.treespark import TreeSparkBatch
+
+    batch = _tree_input_batch(reserved, lengths, "cuda")
+    for r in prefill:
+        batch.is_prefilling_np[r] = True
+        batch.prefill_len_np[r] = lengths[r] + 1
+    sampler = _tree_verify_sampler(batch, 7, [0.0] * len(reserved))
+    scheduled = {rid: [-1] * k for rid, k in zip(batch.req_ids, reserved)}
+    proposals = {}
+    logits = torch.zeros(len(batch.logits_indices), 8, device="cuda")
+    for r, k in enumerate(accepted):
+        if k:
+            proposals[batch.req_ids[r]] = DraftTree(
+                [1] * k, list(range(k)), list(range(1, k + 1))
+            )
+            start = batch.cu_num_logits_np[r]
+            logits[start : start + k, 1] = 10
+    tree = TreeSparkBatch.prepare(batch, proposals, scheduled, 7, async_scheduling=True)
+    assert (
+        tree is not None
+        and tree.active_context_tokens(batch.num_tokens) == batch.num_tokens
+    )
+    result = tree.verify(logits, batch, sampler, 7)
+    assert tree.active_context_tokens(batch.num_tokens) == active
+    assert active == batch.num_tokens - result.num_rejected[-1].item()
+
+
+@pytest.mark.parametrize(
+    ("num_live", "expected_eager"),
+    [(4, None), (8, None), (12, (8, 12)), (0, None)],
+    ids=["rejected-suffix", "exact-fit", "prefill-tail", "dummy"],
+)
+def test_replay_context_slots_preserve_holes_and_split_eager_kv(
+    num_live, expected_eager
+):
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
+        _prepare_replay_context_slots,
+    )
+
+    # Two KV groups, a hole in an earlier request, and stale slots from a
+    # larger step. Only graph-owned padding may be overwritten.
+    slots = torch.arange(2 * 21).reshape(2, 21)
+    slots[:, 2] = PAD_SLOT_ID
+    expected = slots.clone()
+    expected[:, num_live:8] = PAD_SLOT_ID
+    assert _prepare_replay_context_slots(slots, 8, num_live) == expected_eager
+    assert torch.equal(slots, expected)
 
 
 def test_stochastic_tree_replays_without_replacement_after_rejection():
